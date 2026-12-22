@@ -1,0 +1,5 @@
+# Java 8u321+ запрещает SHA-1 подписи JAR (jdk.jar.disabledAlgorithms).
+# Клиент Minecraft 1.6.x подписан SHA-1, поэтому FML 6.x считает его
+# повреждённым. Для процесса игры 1.6.x разрешаем SHA-1 только для JAR,
+# сохраняя остальные ограничения Java по умолчанию.
+jdk.jar.disabledAlgorithms=MD2, MD5, RSA keySize < 1024, DSA keySize < 1024, include jdk.disabled.namedCurves

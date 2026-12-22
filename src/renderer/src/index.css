@@ -1,0 +1,253 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  /* Elite — основная тема */
+  :root,
+  [data-theme='elite'] {
+    --bg: 26 26 26;
+    --surface: 32 32 32;
+    --elevated: 48 48 48;
+    --card: 40 40 40;
+    --border: 58 58 58;
+    --fg: 229 229 229;
+    --muted: 163 163 163;
+    --subtle: 115 115 115;
+    --accent: 180 83 9;
+    --accent-soft: 217 119 6;
+    --accent-border: 180 83 9;
+    --accent-fg: 255 255 255;
+    --control: 217 119 6;
+    --logo: 217 119 6;
+    --logo-bg: 20 20 20;
+    --success: 34 197 94;
+    --warning: 234 179 8;
+    --danger: 239 68 68;
+    --shadow: 0 0 0;
+    color-scheme: dark;
+  }
+
+  /* Dark — Prism-подобная нейтральная тема */
+  [data-theme='prism-dark'] {
+    --bg: 30 30 30;
+    --surface: 37 37 38;
+    --elevated: 45 45 48;
+    --card: 45 45 48;
+    --border: 63 63 70;
+    --fg: 228 228 231;
+    --muted: 161 161 170;
+    --subtle: 113 113 122;
+    --accent: 51 51 51;
+    --accent-soft: 212 212 216;
+    --accent-border: 51 51 51;
+    --accent-fg: 229 229 229;
+    --control: 51 51 51;
+    --logo: 212 212 216;
+    --logo-bg: 10 10 10;
+    --success: 34 197 94;
+    --warning: 234 179 8;
+    --danger: 239 68 68;
+    --shadow: 0 0 0;
+    color-scheme: dark;
+  }
+
+  /* Coffee — нейтральный фон + тёмно-коричневый акцент */
+  [data-theme='coffee'] {
+    --bg: 30 30 30;
+    --surface: 37 37 38;
+    --elevated: 45 45 48;
+    --card: 45 45 48;
+    --border: 63 63 70;
+    --fg: 228 228 231;
+    --muted: 161 161 170;
+    --subtle: 113 113 122;
+    --accent: 92 58 33;
+    --accent-soft: 139 90 43;
+    --accent-border: 92 58 33;
+    --accent-fg: 245 237 228;
+    --control: 139 90 43;
+    --logo: 139 90 43;
+    --logo-bg: 10 10 10;
+    --success: 34 197 94;
+    --warning: 234 179 8;
+    --danger: 239 68 68;
+    --shadow: 0 0 0;
+    color-scheme: dark;
+  }
+
+  /* Amethyst — нейтральный фон + спокойный фиолетовый акцент */
+  [data-theme='amethyst'] {
+    --bg: 30 30 30;
+    --surface: 37 37 38;
+    --elevated: 45 45 48;
+    --card: 45 45 48;
+    --border: 63 63 70;
+    --fg: 228 228 231;
+    --muted: 161 161 170;
+    --subtle: 113 113 122;
+    --accent: 108 82 176;
+    --accent-soft: 154 130 214;
+    --accent-border: 108 82 176;
+    --accent-fg: 255 255 255;
+    --control: 108 82 176;
+    --logo: 139 92 246;
+    --logo-bg: 10 10 10;
+    --success: 34 197 94;
+    --warning: 234 179 8;
+    --danger: 239 68 68;
+    --shadow: 0 0 0;
+    color-scheme: dark;
+  }
+
+  /* Minecraft — нейтральный тёмный фон, зелёный акцент и коричневый логотип.
+     Коричневый используется только для элементов, но не для фонов панелей. */
+  [data-theme='minecraft'] {
+    --bg: 30 30 30;
+    --surface: 35 35 35;
+    --elevated: 42 42 42;
+    --card: 38 38 38;
+    --border: 58 58 58;
+    --fg: 242 242 242;
+    --muted: 198 198 198;
+    --subtle: 156 156 156;
+    --accent: 46 125 50;
+    --accent-soft: 76 175 80;
+    --accent-border: 46 125 50;
+    --accent-fg: 255 255 255;
+    --control: 46 125 50;
+    --logo: 34 197 94;
+    --logo-bg: 10 10 10;
+    --success: 76 175 80;
+    --warning: 255 193 7;
+    --danger: 229 57 53;
+    --shadow: 0 0 0;
+    color-scheme: dark;
+  }
+
+  * {
+    border-color: rgb(var(--border));
+  }
+
+  /* Мгновенная смена темы без анимации сотен цветовых transition. */
+  html.theme-switching *,
+  html.theme-switching *::before,
+  html.theme-switching *::after {
+    transition: none !important;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-bg font-sans text-fg antialiased;
+    margin: 0;
+    overflow: hidden;
+    font-feature-settings:
+      'cv02' 1,
+      'cv03' 1,
+      'cv04' 1,
+      'cv11' 1;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font: inherit;
+  }
+
+  button {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  ::selection {
+    background: rgb(var(--accent) / 0.35);
+    color: rgb(var(--fg));
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    border: 3px solid transparent;
+    border-radius: 999px;
+    background: rgb(var(--fg) / 0.14);
+    background-clip: content-box;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgb(var(--fg) / 0.24);
+    background-clip: content-box;
+  }
+}
+
+@layer utilities {
+  .drag-region {
+    -webkit-app-region: drag;
+  }
+
+  .no-drag {
+    -webkit-app-region: no-drag;
+  }
+
+  .focus-ring {
+    @apply outline-none focus-visible:ring-2 focus-visible:ring-control/60;
+  }
+
+  .scrollbar-none {
+    scrollbar-width: none;
+  }
+
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+
+  .text-balance {
+    text-wrap: balance;
+  }
+}
+
+/* ---------- Скелетоны и прогресс ---------- */
+
+.skeleton {
+  position: relative;
+  overflow: hidden;
+  background: rgb(var(--fg) / 0.06);
+}
+
+.skeleton::after {
+  position: absolute;
+  inset: 0;
+  content: '';
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, rgb(var(--fg) / 0.08), transparent);
+  animation: skeleton-shimmer 1.8s infinite;
+}
+
+@keyframes skeleton-shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
