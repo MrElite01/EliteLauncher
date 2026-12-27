@@ -1,5 +1,4 @@
 import {
-  AlertTriangle,
   Archive,
   Copy,
   Download,
@@ -355,16 +354,6 @@ function PanelContent({
         </div>
 
         {activeDownloads.length > 0 && <BackgroundDownloads downloads={activeDownloads} />}
-
-        {instance.modIssues.length > 0 && (
-          <div className="rounded border border-warning/30 bg-warning/10 p-2 text-[10px] leading-relaxed text-warning">
-            <div className="mb-1 flex items-center gap-1.5 font-medium">
-              <AlertTriangle size={12} />
-              {t('instances.warning')}
-            </div>
-            <p className="text-warning/85">{instance.modIssues[0]?.reason}</p>
-          </div>
-        )}
       </div>
       <GameLogModal
         open={logsOpen}
@@ -379,6 +368,13 @@ function PanelContent({
 type BackgroundDownload =
   | { kind: 'resource'; key: string; updatedAt: number; download: ResourceDownload }
   | { kind: 'build'; key: string; updatedAt: number; job: BuildJob }
+
+/** Значок версии, в которую устанавливается загрузка или сборка. */
+function useTargetIconKey(instanceId: string): string | undefined {
+  return useInstancesStore(
+    (state) => state.instances.find((instance) => instance.id === instanceId)?.iconKey,
+  )
+}
 
 function BackgroundDownloads({ downloads }: { downloads: BackgroundDownload[] }) {
   const { t } = useI18n()
@@ -472,7 +468,7 @@ function BackgroundDownloads({ downloads }: { downloads: BackgroundDownload[] })
         onClose={() => setOpen(false)}
         width="max-w-lg"
       >
-        <div className="space-y-3">
+        <div className="max-h-[64vh] space-y-1.5 overflow-y-auto pr-1">
           {downloads.map((item) =>
             item.kind === 'resource' ? (
               <DownloadRow
@@ -511,6 +507,7 @@ function BuildDownloadRow({
   cancelLabel?: string
 }) {
   const { t } = useI18n()
+  const iconKey = useTargetIconKey(job.instanceId)
   const stageLabel = job.paused
     ? t('panel.downloadPaused')
     : job.status === 'queued'
@@ -524,44 +521,50 @@ function BuildDownloadRow({
 
   return (
     <div
-      className="space-y-1"
+      className="flex items-center gap-2"
       data-build-download={job.taskId}
       data-paused={job.paused ? 'true' : 'false'}
     >
-      <div className="flex items-center gap-1.5">
-        <span className="min-w-0 flex-1 truncate text-[10px] text-fg" title={detail}>
-          {title}
-        </span>
-        <span className="shrink-0 text-[10px] text-subtle">{Math.round(job.percent)}%</span>
-        {onToggle && (
-          <button
-            type="button"
-            className={cn(
-              'focus-ring grid h-5 w-5 shrink-0 place-items-center rounded border transition-colors',
-              job.paused
-                ? 'border-control/50 bg-control/15 text-control hover:bg-control/20'
-                : 'border-border bg-fg/[0.03] text-muted hover:bg-fg/10 hover:text-fg',
-            )}
-            aria-label={job.paused ? t('panel.downloadResume') : t('panel.downloadPause')}
-            title={job.paused ? t('panel.downloadResume') : t('panel.downloadPause')}
-            onClick={() => onToggle(job)}
+      <InstanceIcon iconKey={iconKey} size={20} className="self-center" />
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex items-center gap-1.5">
+          <span
+            className="min-w-0 flex-1 truncate text-[10px] text-fg"
+            title={`${job.instanceName} · ${title} · ${detail}`}
           >
-            {job.paused ? <PlayGlyph /> : <PauseGlyph />}
-          </button>
-        )}
-        {onCancel && (
-          <button
-            type="button"
-            className="focus-ring grid h-5 w-5 shrink-0 place-items-center rounded border border-border bg-fg/[0.03] text-muted transition-colors hover:bg-danger/15 hover:text-danger"
-            aria-label={removeLabel}
-            title={removeLabel}
-            onClick={() => onCancel(job)}
-          >
-            <X size={12} />
-          </button>
-        )}
+            {title}
+          </span>
+          <span className="shrink-0 text-[10px] text-subtle">{Math.round(job.percent)}%</span>
+          {onToggle && (
+            <button
+              type="button"
+              className={cn(
+                'focus-ring grid h-5 w-5 shrink-0 place-items-center rounded border transition-colors',
+                job.paused
+                  ? 'border-control/50 bg-control/15 text-control hover:bg-control/20'
+                  : 'border-border bg-fg/[0.03] text-muted hover:bg-fg/10 hover:text-fg',
+              )}
+              aria-label={job.paused ? t('panel.downloadResume') : t('panel.downloadPause')}
+              title={job.paused ? t('panel.downloadResume') : t('panel.downloadPause')}
+              onClick={() => onToggle(job)}
+            >
+              {job.paused ? <PlayGlyph /> : <PauseGlyph />}
+            </button>
+          )}
+          {onCancel && (
+            <button
+              type="button"
+              className="focus-ring grid h-5 w-5 shrink-0 place-items-center rounded border border-border bg-fg/[0.03] text-muted transition-colors hover:bg-danger/15 hover:text-danger"
+              aria-label={removeLabel}
+              title={removeLabel}
+              onClick={() => onCancel(job)}
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
+        <ProgressBar value={job.percent} className="h-1" />
       </div>
-      <ProgressBar value={job.percent} />
     </div>
   )
 }
@@ -580,6 +583,7 @@ function DownloadRow({
   removeLabel?: string
 }) {
   const { t, language } = useI18n()
+  const iconKey = useTargetIconKey(download.instanceId)
   const bytes = downloadByteText(download, language)
   const stageLabel = download.paused
     ? t('panel.downloadPaused')
@@ -598,41 +602,44 @@ function DownloadRow({
   const cancelLabel = removeLabel ?? t('panel.downloadCancel')
 
   return (
-    <div className="space-y-1">
-      <div className="flex items-center gap-1.5">
-        <span className="min-w-0 flex-1 truncate text-[10px] text-fg" title={detail}>
-          {download.title}
-        </span>
-        <span className="shrink-0 text-[10px] text-subtle">{Math.round(download.percent)}%</span>
-        {onToggle && (
-          <button
-            type="button"
-            className={cn(
-              'focus-ring grid h-5 w-5 shrink-0 place-items-center rounded border transition-colors',
-              download.paused
-                ? 'border-fg/20 bg-fg/10 text-fg hover:bg-fg/15'
-                : 'border-border bg-fg/[0.03] text-muted hover:bg-fg/10 hover:text-fg',
-            )}
-            aria-label={download.paused ? t('panel.downloadResume') : t('panel.downloadPause')}
-            title={download.paused ? t('panel.downloadResume') : t('panel.downloadPause')}
-            onClick={() => onToggle(download)}
-          >
-            {download.paused ? <PlayGlyph /> : <PauseGlyph />}
-          </button>
-        )}
-        {onRemove && (
-          <button
-            type="button"
-            className="focus-ring grid h-5 w-5 shrink-0 place-items-center rounded border border-border bg-fg/[0.03] text-muted transition-colors hover:bg-danger/15 hover:text-danger"
-            aria-label={cancelLabel}
-            title={cancelLabel}
-            onClick={() => onRemove(download)}
-          >
-            <X size={12} />
-          </button>
-        )}
+    <div className="flex items-center gap-2">
+      <InstanceIcon iconKey={iconKey} size={20} className="self-center" />
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex items-center gap-1.5">
+          <span className="min-w-0 flex-1 truncate text-[10px] text-fg" title={detail}>
+            {download.title}
+          </span>
+          <span className="shrink-0 text-[10px] text-subtle">{Math.round(download.percent)}%</span>
+          {onToggle && (
+            <button
+              type="button"
+              className={cn(
+                'focus-ring grid h-5 w-5 shrink-0 place-items-center rounded border transition-colors',
+                download.paused
+                  ? 'border-fg/20 bg-fg/10 text-fg hover:bg-fg/15'
+                  : 'border-border bg-fg/[0.03] text-muted hover:bg-fg/10 hover:text-fg',
+              )}
+              aria-label={download.paused ? t('panel.downloadResume') : t('panel.downloadPause')}
+              title={download.paused ? t('panel.downloadResume') : t('panel.downloadPause')}
+              onClick={() => onToggle(download)}
+            >
+              {download.paused ? <PlayGlyph /> : <PauseGlyph />}
+            </button>
+          )}
+          {onRemove && (
+            <button
+              type="button"
+              className="focus-ring grid h-5 w-5 shrink-0 place-items-center rounded border border-border bg-fg/[0.03] text-muted transition-colors hover:bg-danger/15 hover:text-danger"
+              aria-label={cancelLabel}
+              title={cancelLabel}
+              onClick={() => onRemove(download)}
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
+        <ProgressBar value={download.percent} className="h-1" />
       </div>
-      <ProgressBar value={download.percent} />
     </div>
   )
 }

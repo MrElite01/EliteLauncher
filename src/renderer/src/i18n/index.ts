@@ -1,5 +1,14 @@
 import { useCallback } from 'react'
+import type { Language } from '@shared/constants'
 import { useSettingsStore } from '../store/settings'
+import de from './locales/de'
+import es from './locales/es'
+import fr from './locales/fr'
+import it from './locales/it'
+import pl from './locales/pl'
+import pt from './locales/pt'
+import tr from './locales/tr'
+import zh from './locales/zh'
 
 const ru = {
   'common.close': 'Закрыть',
@@ -229,7 +238,6 @@ const ru = {
   'instances.neverLaunched': 'Ещё не запускался',
   'instances.noSelection': 'Версия не выбрана',
   'instances.noSelectionDesc': 'Выбери карточку, чтобы увидеть действия.',
-  'instances.warning': 'Есть предупреждения совместимости',
   'instances.collapse': 'Свернуть секцию',
   'instances.expand': 'Развернуть секцию',
   'instances.dragHint': 'Перетащи карточку в группу или в «Без группы»',
@@ -267,8 +275,9 @@ const ru = {
   'drop.filesSummary': 'Файлов: {count}',
   'drop.summaryHint': 'Проверьте предупреждения ниже перед установкой.',
   'drop.filesTitle': 'Файлы ({count})',
-  'drop.duplicatesTitle': 'Найдены дубликаты ({count})',
-  'drop.reasonDuplicate': 'Уже есть: {file} ({folder}).',
+  'drop.duplicatesSkippedTitle': 'Дубликаты пропущены',
+  'drop.duplicatesSkippedDesc': 'Уже установлено файлов: {count}.',
+  'drop.incompatibleTitle': 'Несовместимые файлы ({count})',
   'drop.unknownTitle': 'Неизвестные архивы',
   'drop.unknownHint': 'Выберите, куда установить каждый архив.',
   'drop.chooseFolder': 'Куда установить',
@@ -285,6 +294,7 @@ const ru = {
   'drop.reasonVersion': 'Требуется Minecraft {version}.',
   'drop.reasonIris': 'Для шейдеров нужен мод Iris.',
   'drop.reasonPackFormat': 'Формат {format}, ожидается {expected} (может выглядеть некорректно).',
+  'drop.reasonUnknown': 'Не удалось определить тип файла.',
   'drop.removeFile': 'Убрать из установки (файл на диске останется)',
   'drop.restoreFile': 'Вернуть в установку',
   'drop.removedTitle': 'Убрано из установки ({count})',
@@ -295,8 +305,6 @@ const ru = {
   'drop.install': 'Установить',
   'drop.installCompatible': 'Установить только совместимые',
   'drop.installAll': 'Всё равно установить',
-  'drop.removeDuplicates': 'Убрать дубликаты',
-  'drop.removeDuplicatesAndInstall': 'Убрать дубликаты и установить совместимые',
   'drop.noCompatibleHint':
     'Совместимых файлов нет. Нажмите «Всё равно установить», чтобы всё равно скопировать их в папку.',
   'drop.noCompatibleFiles': 'Нет файлов для установки.',
@@ -314,6 +322,7 @@ const ru = {
   'drop.targetsSearch': 'Поиск по версиям...',
   'drop.targetsInstall': 'Установить ({count})',
   'drop.targetsDropHint': 'Отпустите файлы, чтобы выбрать версии',
+  'drop.targetsSelectAll': 'Выбрать все',
   'groups.moveUp': 'Переместить группу вверх',
   'groups.moveDown': 'Переместить группу вниз',
   'groups.deleteDesc': 'Версии вернутся в «Без группы».',
@@ -387,6 +396,7 @@ const ru = {
   'copy.createdTitle': 'Копия создана',
   'copy.createdDesc': 'Версия «{name}» готова.',
   'copy.nameRequired': 'Введите название копии.',
+  'copy.defaultNameSuffix': ' (копия)',
   'copy.note':
     'Файлы копируются на диск, поэтому создание копии может занять время. Оригинальная версия останется без изменений.',
 
@@ -434,6 +444,9 @@ const ru = {
   'mods.installSuccess': 'Мод успешно установлен',
   'mods.installSkipped': 'Мод не установлен',
   'mods.installSkippedDesc': 'Файл уже установлен или для него нет подходящей версии.',
+  'mods.installCancelledTitle': 'Установка отменена',
+  'mods.installCancelledDesc':
+    'Установка модов прервана. Уже установленные файлы могли остаться в версии.',
   'mods.duplicateWarning': 'Похожий файл уже установлен: {file}',
   'mods.tabAll': 'Все',
   'mods.tabFavorites': 'Избранное',
@@ -505,7 +518,7 @@ const ru = {
   'resources.version': 'Версия',
   'resources.versionLoading': 'Загружаем версии...',
   'resources.noVersions': 'Нет доступных версий.',
-  'resources.noCompatibleVersion': 'Нет доступных версий.',
+  'resources.noCompatibleVersion': 'Нет совместимых версий.',
   'resources.versionsCount': 'версий: {count}',
   'resources.selected': 'Выбрано ресурсов: {count}',
   'resources.installSelected': 'Установить ({count})',
@@ -540,6 +553,10 @@ const ru = {
     'Для работы шейдеров нужен Iris. Для Minecraft {version} подходящий Iris не найден.',
   'shader.supportMissingIrisHint':
     'Шейдерпак не был установлен. Установите Iris вручную или выберите другую версию Minecraft.',
+  'shader.supportMissingOculusDesc':
+    'Для работы шейдеров нужен Iris или Oculus. Для Minecraft {version} подходящий мод не найден.',
+  'shader.supportMissingOculusHint':
+    'Шейдерпак не был установлен. Установите Iris или Oculus вручную или выберите другую версию Minecraft.',
   'shader.fabricIrisHint':
     'Попробуйте установить загрузчик Fabric для работы шейдеров с модом Iris.',
   'shader.optifineAlternativeHint':
@@ -855,6 +872,8 @@ const ru = {
   'instanceSettings.worldAddFolder': 'Папка мира',
   'instanceSettings.worldAddedTitle': 'Карта добавлена',
   'instanceSettings.worldAddedDesc': 'Миров добавлено: {count}.',
+  'instanceSettings.worldAddFailedTitle': 'Не удалось добавить часть карт',
+  'instanceSettings.worldAddFailedDesc': 'Не добавлено карт: {count}. Причина: {reason}',
   'instanceSettings.worldLastPlayed': 'Последняя игра: {date}',
   'instanceSettings.worldNeverPlayed': 'Ещё не запускался',
   'instanceSettings.worldDelete': 'Удалить',
@@ -920,8 +939,6 @@ const ru = {
   'builds.importedTitle': 'Сборка успешно импортирована',
   'builds.importedDesc': '«{name}» добавлена в сборки версии «{version}».',
   'builds.progressTitle': 'Добавление сборки',
-  'builds.progressDesc':
-    'Установка сборок по выбранным версиям. Окно можно закрыть — установка продолжится в фоне и останется в «Фоновых загрузках».',
   'builds.progressPreparing': 'Подготовка сборки',
   'builds.progressInstalling': 'Установка ресурсов',
   'builds.progressQueued': 'В очереди',
@@ -929,8 +946,6 @@ const ru = {
   'builds.progressFailed': 'Ошибка',
   'builds.progressBuild': 'Сборка: {name}',
   'builds.progressHide': 'Скрыть окно',
-  'builds.progressHint':
-    'Если закрыть окно, установка продолжится в фоне, а прогресс появится в «Фоновых загрузках».',
 
   'status.minecraft': 'Minecraft {version}',
   'status.noSelection': 'Minecraft не выбран',
@@ -995,6 +1010,9 @@ const ru = {
   'settings.themeAmethyst': 'Фиолетовая',
   'settings.themeMinecraft': 'Зелёная',
   'settings.language': 'Язык',
+  'settings.minecraftLanguage': 'Язык Minecraft как в лаунчере',
+  'settings.minecraftLanguageDesc':
+    'Менять язык игры вместе с языком лаунчера. Если выключено, Minecraft запускается на английском.',
   'settings.russian': 'Русский',
   'settings.english': 'English',
   'settings.instances': 'Версии',
@@ -1172,6 +1190,11 @@ const ru = {
   'errors.DOWNLOAD_FAILED': 'Не удалось скачать файлы Minecraft. Проверьте интернет или зеркало.',
   'errors.UPDATE_FAILED': 'Не удалось проверить или установить обновление.',
   'errors.UNINSTALL_FAILED': 'Не удалось запустить удаление лаунчера.',
+
+  'crash.title': 'Что-то пошло не так',
+  'crash.description': 'Произошла ошибка интерфейса. Перезагрузите лаунчер.',
+  'crash.reload': 'Перезагрузить',
+  'crash.details': 'Подробности',
 } as const
 
 export type TranslationKey = keyof typeof ru
@@ -1402,7 +1425,6 @@ const en: Record<TranslationKey, string> = {
   'instances.neverLaunched': 'Never launched',
   'instances.noSelection': 'No instance selected',
   'instances.noSelectionDesc': 'Select a card to see available actions.',
-  'instances.warning': 'Compatibility warnings',
   'instances.collapse': 'Collapse section',
   'instances.expand': 'Expand section',
   'instances.dragHint': 'Drag a card into a group or into “Ungrouped”',
@@ -1440,8 +1462,9 @@ const en: Record<TranslationKey, string> = {
   'drop.filesSummary': 'Files: {count}',
   'drop.summaryHint': 'Review the warnings below before installing.',
   'drop.filesTitle': 'Files ({count})',
-  'drop.duplicatesTitle': 'Duplicates found ({count})',
-  'drop.reasonDuplicate': 'Already installed: {file} ({folder}).',
+  'drop.duplicatesSkippedTitle': 'Duplicates skipped',
+  'drop.duplicatesSkippedDesc': 'Already installed files: {count}.',
+  'drop.incompatibleTitle': 'Incompatible files ({count})',
   'drop.unknownTitle': 'Unknown archives',
   'drop.unknownHint': 'Choose where to install each archive.',
   'drop.chooseFolder': 'Install to',
@@ -1458,6 +1481,7 @@ const en: Record<TranslationKey, string> = {
   'drop.reasonVersion': 'Requires Minecraft {version}.',
   'drop.reasonIris': 'Shaders require the Iris mod.',
   'drop.reasonPackFormat': 'Format {format}, expected {expected} (may look incorrect).',
+  'drop.reasonUnknown': 'Could not determine the file type.',
   'drop.removeFile': 'Exclude from install (the file stays on disk)',
   'drop.restoreFile': 'Return to install',
   'drop.removedTitle': 'Excluded from install ({count})',
@@ -1468,8 +1492,6 @@ const en: Record<TranslationKey, string> = {
   'drop.install': 'Install',
   'drop.installCompatible': 'Install compatible only',
   'drop.installAll': 'Install anyway',
-  'drop.removeDuplicates': 'Remove duplicates',
-  'drop.removeDuplicatesAndInstall': 'Remove duplicates and install compatible',
   'drop.noCompatibleHint':
     'No compatible files. Click “Install anyway” to copy them into the folder regardless.',
   'drop.noCompatibleFiles': 'No files to install.',
@@ -1487,6 +1509,7 @@ const en: Record<TranslationKey, string> = {
   'drop.targetsSearch': 'Search versions...',
   'drop.targetsInstall': 'Install ({count})',
   'drop.targetsDropHint': 'Drop the files to choose versions',
+  'drop.targetsSelectAll': 'Select all',
   'groups.moveUp': 'Move group up',
   'groups.moveDown': 'Move group down',
   'groups.deleteDesc': 'Instances will return to “Ungrouped”.',
@@ -1560,6 +1583,7 @@ const en: Record<TranslationKey, string> = {
   'copy.createdTitle': 'Copy created',
   'copy.createdDesc': 'Instance “{name}” is ready.',
   'copy.nameRequired': 'Enter a copy name.',
+  'copy.defaultNameSuffix': ' (copy)',
   'copy.note':
     'Files are copied on disk, so creating a copy may take a while. The original instance stays untouched.',
 
@@ -1608,6 +1632,9 @@ const en: Record<TranslationKey, string> = {
   'mods.installSuccess': 'Mod installed successfully',
   'mods.installSkipped': 'Mod was not installed',
   'mods.installSkippedDesc': 'The file is already installed or has no compatible version.',
+  'mods.installCancelledTitle': 'Installation cancelled',
+  'mods.installCancelledDesc':
+    'Mod installation was interrupted. Files already installed may remain in the instance.',
   'mods.duplicateWarning': 'A similar file is already installed: {file}',
   'mods.tabAll': 'All',
   'mods.tabFavorites': 'Favorites',
@@ -1679,7 +1706,7 @@ const en: Record<TranslationKey, string> = {
   'resources.version': 'Version',
   'resources.versionLoading': 'Loading versions...',
   'resources.noVersions': 'No available versions.',
-  'resources.noCompatibleVersion': 'No versions available.',
+  'resources.noCompatibleVersion': 'No compatible versions.',
   'resources.versionsCount': 'versions: {count}',
   'resources.selected': 'Selected: {count}',
   'resources.installSelected': 'Install ({count})',
@@ -1715,6 +1742,10 @@ const en: Record<TranslationKey, string> = {
     'Shaders require Iris. No suitable Iris was found for Minecraft {version}.',
   'shader.supportMissingIrisHint':
     'The shader pack was not installed. Install Iris manually or choose another Minecraft version.',
+  'shader.supportMissingOculusDesc':
+    'Shaders require Iris or Oculus. No suitable mod was found for Minecraft {version}.',
+  'shader.supportMissingOculusHint':
+    'The shader pack was not installed. Install Iris or Oculus manually or choose another Minecraft version.',
   'shader.fabricIrisHint': 'Try installing the Fabric loader to use shaders with the Iris mod.',
   'shader.optifineAlternativeHint':
     'Try installing the Fabric, Quilt or NeoForge loader with the Iris and Sodium mods.',
@@ -2030,6 +2061,8 @@ const en: Record<TranslationKey, string> = {
   'instanceSettings.worldAddFolder': 'World folder',
   'instanceSettings.worldAddedTitle': 'Map added',
   'instanceSettings.worldAddedDesc': 'Worlds added: {count}.',
+  'instanceSettings.worldAddFailedTitle': 'Some worlds could not be added',
+  'instanceSettings.worldAddFailedDesc': 'Worlds not added: {count}. Reason: {reason}',
   'instanceSettings.worldLastPlayed': 'Last played: {date}',
   'instanceSettings.worldNeverPlayed': 'Never played',
   'instanceSettings.worldDelete': 'Delete',
@@ -2095,8 +2128,6 @@ const en: Record<TranslationKey, string> = {
   'builds.importedTitle': 'Build imported successfully',
   'builds.importedDesc': '“{name}” was added to the builds of “{version}”.',
   'builds.progressTitle': 'Adding modpack',
-  'builds.progressDesc':
-    'Installing modpacks into the selected versions. You can close this window — installation will continue in the background and stay in “Background downloads”.',
   'builds.progressPreparing': 'Preparing modpack',
   'builds.progressInstalling': 'Installing resources',
   'builds.progressQueued': 'Queued',
@@ -2104,8 +2135,6 @@ const en: Record<TranslationKey, string> = {
   'builds.progressFailed': 'Failed',
   'builds.progressBuild': 'Modpack: {name}',
   'builds.progressHide': 'Hide window',
-  'builds.progressHint':
-    'If you close the window, installation continues in the background and its progress stays in “Background downloads”.',
 
   'status.minecraft': 'Minecraft {version}',
   'status.noSelection': 'No Minecraft instance selected',
@@ -2170,6 +2199,9 @@ const en: Record<TranslationKey, string> = {
   'settings.themeAmethyst': 'Purple',
   'settings.themeMinecraft': 'Green',
   'settings.language': 'Language',
+  'settings.minecraftLanguage': 'Minecraft language follows the launcher',
+  'settings.minecraftLanguageDesc':
+    'Change the game language together with the launcher language. When disabled, Minecraft launches in English.',
   'settings.russian': 'Русский',
   'settings.english': 'English',
   'settings.instances': 'Instances',
@@ -2348,14 +2380,30 @@ const en: Record<TranslationKey, string> = {
   'errors.DOWNLOAD_FAILED': 'Could not download Minecraft files. Check your connection or mirror.',
   'errors.UPDATE_FAILED': 'Could not check for or install the update.',
   'errors.UNINSTALL_FAILED': 'Could not start the uninstaller.',
+
+  'crash.title': 'Something went wrong',
+  'crash.description': 'The interface crashed. Reload the launcher.',
+  'crash.reload': 'Reload',
+  'crash.details': 'Details',
 }
 
-const dictionaries = { ru, en } satisfies Record<string, Record<TranslationKey, string>>
+const dictionaries: Record<Language, Record<TranslationKey, string>> = {
+  ru,
+  en,
+  de,
+  fr,
+  es,
+  it,
+  pt,
+  pl,
+  tr,
+  zh,
+}
 
 export type Translate = (key: TranslationKey, vars?: Record<string, string | number>) => string
 
 export function translate(
-  language: keyof typeof dictionaries,
+  language: Language,
   key: TranslationKey,
   vars?: Record<string, string | number>,
 ): string {
@@ -2367,7 +2415,7 @@ export function translate(
   )
 }
 
-export function useI18n(): { t: Translate; language: keyof typeof dictionaries } {
+export function useI18n(): { t: Translate; language: Language } {
   const language = useSettingsStore((state) => state.settings.language)
 
   const t = useCallback<Translate>((key, vars) => translate(language, key, vars), [language])

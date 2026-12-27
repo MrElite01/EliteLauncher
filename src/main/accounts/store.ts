@@ -55,8 +55,10 @@ interface AccountsFile {
 
 const ACCOUNTS_FILE = 'accounts.json'
 const SKINS_DIRECTORY = 'skins'
+const SHARED_SKINS_DIRECTORY = 'shared'
 const OFFLINE_NAME = /^[A-Za-z0-9_]{1,16}$/
 const SKIN_NAME = /^.{1,40}$/s
+const SAFE_ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 const MAX_SKIN_BYTES = 4 * 1024 * 1024
 
@@ -64,6 +66,29 @@ let cache: AccountsFile | null = null
 
 function accountsPath(): string {
   return path.join(app.getPath('userData'), ACCOUNTS_FILE)
+}
+
+/** Допустимый id аккаунта — безопасное имя папки (UUID и старые id из букв/цифр). */
+function isValidAccountId(value: string): boolean {
+  return value !== SHARED_SKINS_DIRECTORY && SAFE_ACCOUNT_ID.test(value)
+}
+
+/** Возвращает путь к прямому дочернему элементу directory или null при выходе за её пределы. */
+function safeChildPath(directory: string, child: string): string | null {
+  if (!child || child === '.' || child === '..') return null
+  if (child.includes('/') || child.includes('\\') || child.includes('\0')) return null
+  const resolvedDirectory = path.resolve(directory)
+  const resolved = path.resolve(resolvedDirectory, child)
+  const relative = path.relative(resolvedDirectory, resolved)
+  if (
+    !relative ||
+    relative === '..' ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    return null
+  }
+  return relative === child ? resolved : null
 }
 
 function defaultAccount(): StoredAccount {
@@ -76,27 +101,31 @@ function defaultAccount(): StoredAccount {
   }
 }
 
+function createDefaultFile(): AccountsFile {
+  const account = defaultAccount()
+  return { version: 1, activeId: account.id, accounts: [account], sharedSkins: [] }
+}
+
 function readFile(): AccountsFile {
   if (cache) return cache
 
   const target = accountsPath()
   if (!fs.existsSync(target)) {
-    cache = { version: 1, activeId: null, accounts: [defaultAccount()], sharedSkins: [] }
-    cache.activeId = cache.accounts[0]?.id ?? null
-    writeFile(cache)
+    cache = createDefaultFile()
+    try {
+      writeFile(cache)
+    } catch (error) {
+      logger.warn('Не удалось сохранить начальный accounts.json', error)
+    }
     return cache
   }
 
+  let parsed: unknown
   try {
-    const raw = JSON.parse(fs.readFileSync(target, 'utf8')) as Partial<AccountsFile>
-    const sharedSkins = normalizeSkins(raw.sharedSkins).map((skin) => ({ ...skin, shared: true }))
-    const accounts = normalizeAccounts(raw.accounts, sharedSkins)
-    const activeId =
-      typeof raw.activeId === 'string' && accounts.some((account) => account.id === raw.activeId)
-        ? raw.activeId
-        : (accounts[0]?.id ?? null)
-    cache = { version: 1, activeId, accounts, sharedSkins }
-    if (activeId !== raw.activeId) writeFile(cache)
+    parsed = JSON.parse(fs.readFileSync(target, 'utf8')) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('accounts.json имеет некорректную структуру')
+    }
   } catch (error) {
     logger.error('Не удалось прочитать accounts.json, файл сохранён как резервная копия', error)
     const backup = `${target}.corrupt-${Date.now()}`
@@ -105,7 +134,37 @@ function readFile(): AccountsFile {
     } catch (backupError) {
       logger.warn('Не удалось сохранить копию повреждённого accounts.json', backupError)
     }
-    cache = { version: 1, activeId: null, accounts: [], sharedSkins: [] }
+    // Восстанавливаем рабочий файл со стандартным профилем, чтобы не остаться
+    // с пустым списком аккаунтов и не упасть при запуске.
+    const fallback = createDefaultFile()
+    cache = fallback
+    try {
+      writeFile(fallback)
+    } catch (writeError) {
+      logger.error('Не удалось восстановить accounts.json', writeError)
+    }
+    return cache
+  }
+
+  const raw = parsed as Partial<AccountsFile>
+  const sharedSkins = normalizeSkins(raw.sharedSkins).map((skin) => ({ ...skin, shared: true }))
+  let accounts = normalizeAccounts(raw.accounts, sharedSkins)
+  let needsWrite = false
+  if (accounts.length === 0) {
+    accounts = [defaultAccount()]
+    needsWrite = true
+  }
+  const activeId =
+    typeof raw.activeId === 'string' && accounts.some((account) => account.id === raw.activeId)
+      ? raw.activeId
+      : (accounts[0]?.id ?? null)
+  cache = { version: 1, activeId, accounts, sharedSkins }
+  if (needsWrite || activeId !== raw.activeId) {
+    try {
+      writeFile(cache)
+    } catch (error) {
+      logger.warn('Не удалось сохранить нормализованный accounts.json', error)
+    }
   }
 
   return cache
@@ -120,7 +179,8 @@ function normalizeAccounts(value: unknown, sharedSkins: StoredSkin[] = []): Stor
   for (const item of value) {
     if (!item || typeof item !== 'object') continue
     const raw = item as Record<string, unknown>
-    const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim().slice(0, 128) : ''
+    const rawId = typeof raw.id === 'string' ? raw.id.trim() : ''
+    const id = isValidAccountId(rawId) ? rawId : ''
     const ely = typeof raw.ely === 'string' && raw.ely ? raw.ely : undefined
     const type: 'offline' | 'ely' = raw.type === 'ely' && ely ? 'ely' : 'offline'
     const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 16) : ''
@@ -173,7 +233,14 @@ function normalizeSkins(value: unknown): StoredSkin[] {
     const id = typeof raw.id === 'string' ? raw.id.trim().slice(0, 128) : ''
     const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 40) : ''
     const rawFileName = typeof raw.fileName === 'string' ? raw.fileName.trim().slice(0, 160) : ''
-    const fileName = rawFileName && path.basename(rawFileName) === rawFileName ? rawFileName : ''
+    const fileName =
+      rawFileName &&
+      rawFileName !== '.' &&
+      rawFileName !== '..' &&
+      !/[\\/\0]/.test(rawFileName) &&
+      path.basename(rawFileName) === rawFileName
+        ? rawFileName
+        : ''
     if (!id || !name || !fileName || ids.has(id)) continue
 
     ids.add(id)
@@ -194,32 +261,35 @@ function normalizeSkins(value: unknown): StoredSkin[] {
 function writeFile(data: AccountsFile): void {
   const target = accountsPath()
   const temporary = `${target}.${process.pid}.tmp`
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  fs.writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
   try {
-    fs.renameSync(temporary, target)
-    return
-  } catch (error) {
-    logger.warn('Не удалось атомарно заменить accounts.json, пробуем копирование', error)
-  }
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
+    try {
+      fs.renameSync(temporary, target)
+      return
+    } catch (error) {
+      logger.warn('Не удалось атомарно заменить accounts.json, пробуем копирование', error)
+    }
 
-  // Копирование поверх не удаляет цель: при ошибке старый accounts.json
-  // остаётся на месте, а tmp-файл можно восстановить вручную.
-  try {
+    // Копирование поверх не удаляет цель: при ошибке старый accounts.json
+    // остаётся на месте.
     fs.copyFileSync(temporary, target)
     fs.rmSync(temporary, { force: true })
   } catch (error) {
-    logger.error('Не удалось записать accounts.json, данные остались в tmp-файле', {
-      temporary,
-      error,
-    })
+    try {
+      fs.rmSync(temporary, { force: true })
+    } catch {
+      // Временный файл мог не успеть создаться.
+    }
+    logger.error('Не удалось записать accounts.json', error)
     throw error
   }
 }
 
+/** Сначала атомарно пишем на диск, и только потом обновляем кэш в памяти. */
 function save(data: AccountsFile): AccountsFile {
-  cache = data
   writeFile(data)
+  cache = data
   return data
 }
 
@@ -357,20 +427,18 @@ export function removeAccount(accountId: string): AccountsSnapshot {
     throw new AppException('ACCOUNTS_FAILED', 'Аккаунт не найден.')
   }
 
-  if (removed) deleteCachedSkin(removed.name)
-
   const activeId =
     data.activeId === accountId
       ? (accounts[0]?.id ?? null)
       : (data.activeId ?? accounts[0]?.id ?? null)
   const snapshot = toSnapshot(save({ ...data, accounts, activeId }))
-  try {
-    fs.rmSync(path.join(app.getPath('userData'), SKINS_DIRECTORY, accountId), {
-      recursive: true,
-      force: true,
-    })
-  } catch (error) {
-    logger.warn('Не удалось удалить папку скинов аккаунта', error)
+  if (removed) deleteCachedSkin(removed.name)
+  if (removed && isValidAccountId(removed.id)) {
+    try {
+      fs.rmSync(skinsDirectory(removed.id), { recursive: true, force: true })
+    } catch (error) {
+      logger.warn('Не удалось удалить папку скинов аккаунта', error)
+    }
   }
   return snapshot
 }
@@ -624,13 +692,11 @@ export function removeAccountSkin(accountId: string, skinId: string): SkinsSnaps
         return { ...item, activeSkinId: localFallback ?? remaining[0]?.id }
       }),
     })
-    try {
-      fs.rmSync(path.join(sharedSkinsDirectory(), path.basename(sharedSkin.fileName)), {
-        force: true,
-      })
-    } catch (error) {
-      logger.warn('Не удалось удалить общий файл скина', error)
-    }
+    removeSkinFile(
+      sharedSkinsDirectory(),
+      sharedSkin.fileName,
+      'Не удалось удалить общий файл скина',
+    )
     return toSkinsSnapshot(findAccount(accountId), next)
   }
 
@@ -652,27 +718,47 @@ export function removeAccountSkin(accountId: string, skinId: string): SkinsSnaps
     accounts: data.accounts.map((item) => (item.id === account.id ? updated : item)),
   })
 
-  try {
-    fs.rmSync(path.join(skinsDirectory(accountId), skin.fileName), { force: true })
-  } catch (error) {
-    logger.warn('Не удалось удалить файл скина', error)
-  }
+  removeSkinFile(skinsDirectory(accountId), skin.fileName, 'Не удалось удалить файл скина')
 
   return toSkinsSnapshot(updated, next)
 }
 
 function findAccount(accountId: string): StoredAccount {
+  if (!isValidAccountId(accountId)) {
+    throw new AppException('ACCOUNTS_FAILED', 'Аккаунт не найден.')
+  }
   const account = readFile().accounts.find((item) => item.id === accountId)
   if (!account) throw new AppException('ACCOUNTS_FAILED', 'Аккаунт не найден.')
   return account
 }
 
+function skinsRoot(): string {
+  return path.join(app.getPath('userData'), SKINS_DIRECTORY)
+}
+
 function skinsDirectory(accountId: string): string {
-  return path.join(app.getPath('userData'), SKINS_DIRECTORY, accountId)
+  if (!isValidAccountId(accountId)) {
+    throw new AppException('ACCOUNTS_FAILED', 'Некорректный идентификатор аккаунта.')
+  }
+  const directory = safeChildPath(skinsRoot(), accountId)
+  if (!directory) {
+    throw new AppException('ACCOUNTS_FAILED', 'Некорректный идентификатор аккаунта.')
+  }
+  return directory
 }
 
 function sharedSkinsDirectory(): string {
-  return path.join(app.getPath('userData'), SKINS_DIRECTORY, 'shared')
+  return path.join(skinsRoot(), SHARED_SKINS_DIRECTORY)
+}
+
+function removeSkinFile(directory: string, fileName: string, warning: string): void {
+  const target = safeChildPath(directory, fileName)
+  if (!target) return
+  try {
+    fs.rmSync(target, { force: true })
+  } catch (error) {
+    logger.warn(warning, error)
+  }
 }
 
 /** Личные скины аккаунта + общие скины «для всех». */
@@ -685,8 +771,8 @@ function toSkinsSnapshot(account: StoredAccount, data: AccountsFile = readFile()
     let dataUrl = ''
     try {
       const directory = skin.shared ? sharedSkinsDirectory() : skinsDirectory(account.id)
-      const file = path.join(directory, path.basename(skin.fileName))
-      dataUrl = `data:image/png;base64,${fs.readFileSync(file).toString('base64')}`
+      const file = safeChildPath(directory, skin.fileName)
+      if (file) dataUrl = `data:image/png;base64,${fs.readFileSync(file).toString('base64')}`
     } catch {
       // Файл мог быть удалён вручную: карточка останется, превью будет пустым.
     }

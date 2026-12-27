@@ -145,17 +145,13 @@ export async function inspectMod(
   const projectTitle =
     typeof project.title === 'string' && project.title.trim() ? project.title.trim() : projectQuery
   const projectSlug = typeof project.slug === 'string' ? project.slug : ''
-  const duplicate = projectSlug
-    ? (instance.modFiles ?? []).find((file) =>
-        normalizeFileName(file).includes(normalizeFileName(projectSlug)),
-      )
-    : undefined
+  const duplicate = (instance.modFiles ?? []).find((file) =>
+    fileBelongsToProject(file, projectSlug, projectId),
+  )
 
   const loaders = loaderFilter(instance.loader)
-  const baseVersion =
-    (await resolveVersion(projectId, instance.mcVersion, loaders).catch(() => null)) ??
-    (await fetchLatestVersion(projectId))
-  const compatible = true
+  const baseVersion = await resolveVersion(projectId, instance.mcVersion, loaders)
+  const compatible = Boolean(baseVersion && isCompatible(baseVersion, instance.mcVersion, loaders))
 
   const dependencies: ModDependencyCheck[] = []
   if (baseVersion) {
@@ -172,7 +168,7 @@ export async function inspectMod(
           typeof dependency.version_id === 'string' ? dependency.version_id : undefined
 
         if (!dependencyProjectId && dependencyVersionId) {
-          const rawVersion = await fetchVersion(dependencyVersionId)
+          const rawVersion = await fetchVersion(dependencyVersionId).catch(() => null)
           dependencyProjectId = rawVersion?.projectId ?? ''
         }
         if (!dependencyProjectId || seen.has(dependencyProjectId)) continue
@@ -216,6 +212,7 @@ export async function inspectMod(
     mcVersion: instance.mcVersion,
     loader: instance.loader,
     compatible,
+    ...(compatible ? {} : { reason: `Нет версии для ${instance.loader} ${instance.mcVersion}.` }),
     ...(duplicate ? { duplicate } : {}),
     dependencies,
   }
@@ -236,10 +233,9 @@ export async function installMod(
     rawOptions && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
       ? (rawOptions as Record<string, unknown>)
       : {}
-  // requireCompatible используется для установки шейдерного мода: он обязан
-  // точно подходить версии игры и загрузчику. Для обычных модов ограничений нет.
-  const requireCompatible = options.requireCompatible === true
-  const force = options.force === true || !requireCompatible
+  // Без явного «Всё равно установить» версия обязана подходить версии игры
+  // и загрузчику — и для корневого мода, и для зависимостей.
+  const force = options.force === true
   const versionId =
     typeof options.versionId === 'string' && options.versionId.trim()
       ? options.versionId.trim()
@@ -255,6 +251,7 @@ export async function installMod(
   const projectId = requireString(project.id, 'Modrinth не вернул ID проекта.')
   const projectTitle =
     typeof project.title === 'string' && project.title.trim() ? project.title.trim() : projectQuery
+  const projectSlug = typeof project.slug === 'string' ? project.slug : ''
 
   report({
     instanceId,
@@ -281,14 +278,13 @@ export async function installMod(
     if (seen.has(dependencyProjectId)) return
     seen.add(dependencyProjectId)
 
-    const version =
-      (await resolveVersion(
-        dependencyProjectId,
-        instance.mcVersion,
-        loaders,
-        dependencyVersionId,
-        allowIncompatible,
-      )) ?? (allowIncompatible ? await fetchLatestVersion(dependencyProjectId) : null)
+    const version = await resolveVersion(
+      dependencyProjectId,
+      instance.mcVersion,
+      loaders,
+      dependencyVersionId,
+      allowIncompatible,
+    )
     if (!version) {
       skipped.push({
         projectId: dependencyProjectId,
@@ -322,17 +318,17 @@ export async function installMod(
         typeof dependency.version_id === 'string' ? dependency.version_id : undefined
 
       if (dependencyProject) {
-        await resolve(dependencyProject, dependencyVersion, depth + 1)
+        await resolve(dependencyProject, dependencyVersion, depth + 1, allowIncompatible)
       } else if (dependencyVersion) {
-        const rawVersion = await fetchVersion(dependencyVersion)
+        const rawVersion = await fetchVersion(dependencyVersion).catch(() => null)
         if (rawVersion?.projectId) {
-          await resolve(rawVersion.projectId, dependencyVersion, depth + 1)
+          await resolve(rawVersion.projectId, dependencyVersion, depth + 1, allowIncompatible)
         }
       }
     }
   }
 
-  await resolve(projectId, versionId, 0, force || Boolean(versionId))
+  await resolve(projectId, versionId, 0, force)
 
   const rootTarget = targets.find((target) => target.projectId === projectId)
   if (!rootTarget) {
@@ -352,6 +348,8 @@ export async function installMod(
     return sum + (file?.size && file.size > 0 ? file.size : 0)
   }, 0)
   let downloadedBytes = 0
+  const existingMods = (instance.modFiles ?? []).map((name) => name.toLowerCase())
+  const plannedTargets = new Set<string>()
 
   for (let index = 0; index < targets.length; index += 1) {
     if (control?.cancelled) throw new DownloadCancelledError()
@@ -367,7 +365,25 @@ export async function installMod(
       continue
     }
 
-    const fileName = path.basename(file.filename)
+    let fileName = sanitizeJarName(path.basename(file.filename))
+    if (!fileName) {
+      skipped.push({
+        projectId: target.projectId,
+        title: target.title,
+        reason: 'Некорректное имя файла в версии Modrinth.',
+      })
+      continue
+    }
+    const existingPath = path.join(modsDirectory, fileName)
+    const existingStat = await fs.stat(existingPath).catch(() => null)
+    const ownFile = fileBelongsToProject(fileName, projectSlug, target.projectId)
+    if (plannedTargets.has(fileName.toLowerCase()) || (existingStat && !ownFile)) {
+      // Не перезаписываем чужой мод с тем же именем: добавляем суффикс проекта.
+      const extension = path.extname(fileName)
+      const base = fileName.slice(0, fileName.length - extension.length)
+      fileName = `${base}-${target.projectId.slice(0, 8)}${extension}`
+    }
+    plannedTargets.add(fileName.toLowerCase())
     const targetPath = path.join(modsDirectory, fileName)
 
     report({
@@ -409,6 +425,16 @@ export async function installMod(
       })
       downloadedBytes += file.size && file.size > 0 ? file.size : receivedBytes
       installed.push({ projectId: target.projectId, title: target.title, fileName })
+      if (target.projectId === projectId) {
+        // Обновление мода: старая версия того же проекта не должна оставаться
+        // рядом с новой (иначе игра увидит два jar одного мода).
+        const oldNames = new Set([...existingMods, ...(instance.modFiles ?? [])])
+        for (const oldName of oldNames) {
+          if (oldName.toLowerCase() === fileName.toLowerCase()) continue
+          if (!fileBelongsToProject(oldName, projectSlug, projectId)) continue
+          await fs.rm(path.join(modsDirectory, oldName), { force: true }).catch(() => undefined)
+        }
+      }
     } catch (error) {
       if (control?.cancelled) throw new DownloadCancelledError()
       if (target.projectId === projectId) throw error
@@ -443,26 +469,41 @@ async function resolveVersion(
   acceptIncompatible = false,
 ): Promise<ResolvedVersion | null> {
   if (preferredVersionId) {
-    const preferred = await fetchVersion(preferredVersionId)
+    // Ошибка загрузки выбранной версии/зависимости не должна срывать установку:
+    // пробуем подобрать совместимую версию из списка проекта.
+    const preferred = await fetchVersion(preferredVersionId).catch(() => null)
     if (preferred && (acceptIncompatible || isCompatible(preferred, mcVersion, loaders))) {
       return preferred
     }
+  }
+
+  const findVersion = async (params: URLSearchParams | null): Promise<ResolvedVersion | null> => {
+    const query = params ? `?${params.toString()}` : ''
+    const versions = await fetchJson<unknown>([
+      `${MODRINTH_API}/project/${encodeURIComponent(projectId)}/version${query}`,
+    ])
+    if (!Array.isArray(versions)) return null
+
+    for (const raw of versions as RawVersion[]) {
+      const version = mapVersion(raw)
+      if (version && (acceptIncompatible || isCompatible(version, mcVersion, loaders))) {
+        return version
+      }
+    }
+    return null
   }
 
   const params = new URLSearchParams({
     loaders: JSON.stringify(loaders),
     game_versions: JSON.stringify([mcVersion]),
   })
-  const versions = await fetchJson<unknown>([
-    `${MODRINTH_API}/project/${encodeURIComponent(projectId)}/version?${params.toString()}`,
-  ])
-  if (!Array.isArray(versions)) return null
+  const compatible = await findVersion(params)
+  if (compatible || !acceptIncompatible) return compatible
 
-  for (const raw of versions as RawVersion[]) {
-    const version = mapVersion(raw)
-    if (version && isCompatible(version, mcVersion, loaders)) return version
-  }
-  return null
+  // «Всё равно установить»: если совместимой версии нет, берём последнюю
+  // версию проекта — сначала для того же загрузчика, затем любую.
+  const loadersOnly = new URLSearchParams({ loaders: JSON.stringify(loaders) })
+  return (await findVersion(loadersOnly)) ?? (await findVersion(null))
 }
 
 /** Есть ли у проекта на Modrinth версия под эту версию игры и загрузчик. */
@@ -473,19 +514,6 @@ export async function hasCompatibleModVersion(
 ): Promise<boolean> {
   const version = await resolveVersion(projectId, mcVersion.trim(), loaderFilter(loader))
   return Boolean(version && chooseFile(version.files))
-}
-
-async function fetchLatestVersion(projectId: string): Promise<ResolvedVersion | null> {
-  const versions = await fetchJson<unknown>([
-    `${MODRINTH_API}/project/${encodeURIComponent(projectId)}/version`,
-  ])
-  if (!Array.isArray(versions)) return null
-
-  for (const raw of versions as RawVersion[]) {
-    const version = mapVersion(raw)
-    if (version && chooseFile(version.files)) return version
-  }
-  return null
 }
 
 async function fetchVersion(versionId: string): Promise<ResolvedVersion | null> {
@@ -623,8 +651,37 @@ function loaderFilter(loader: LoaderType): string[] {
   return loader === 'quilt' ? ['quilt', 'fabric'] : [loader]
 }
 
-function normalizeFileName(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9]/g, '')
+/**
+ * Имя файла мода принадлежит проекту: slug/id должен быть отдельным токеном
+ * в начале или конце имени, а не произвольной подстрокой.
+ */
+function fileBelongsToProject(fileName: string, slug: string, projectId: string): boolean {
+  const base = fileName
+    .toLowerCase()
+    .replace(/\.jar$/, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  if (!base) return false
+  for (const rawToken of [slug, projectId]) {
+    const token = rawToken
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+    if (!token) continue
+    if (base === token) return true
+    if (base.startsWith(`${token}-`) || base.endsWith(`-${token}`)) return true
+  }
+  return false
+}
+
+function sanitizeJarName(value: string): string | null {
+  const name = path.basename(value).trim()
+  if (!name || name === '.' || name === '..') return null
+  if (!/\.jar$/i.test(name)) return null
+  const clean = [...name]
+    .map((char) => (char.charCodeAt(0) < 32 || '<>:"/\\|?*'.includes(char) ? '_' : char))
+    .join('')
+  return clean.length > 200 ? `${clean.slice(0, 196)}.jar` : clean
 }
 
 function isLoader(value: unknown): value is LoaderType {

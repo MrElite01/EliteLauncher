@@ -6,7 +6,7 @@ import { PixelAvatar } from './PixelAvatar'
 
 /**
  * Голова скина Ely.by, вырезанная из сырой текстуры 64×64.
- * Для оффлайн-аккаунтов без скина Ely.by показывается обычный PixelAvatar.
+ * Если скина нет (или аккаунт оффлайн), показывается голова Стива.
  */
 export function SkinHead({
   account,

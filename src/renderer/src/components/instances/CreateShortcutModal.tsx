@@ -14,6 +14,7 @@ import {
 } from '../../lib/iconCatalog'
 import { renderIconPng } from '../../lib/iconPng'
 import { ipc } from '../../lib/ipc'
+import { LOADER_LABELS } from '../../lib/loaders'
 import { cn } from '../../lib/utils'
 import { useAccountStore } from '../../store/account'
 import { useCustomIconsStore } from '../../store/customIcons'
@@ -217,9 +218,7 @@ export function CreateShortcutModal() {
               {instance.name}
             </p>
             <p className="mt-0.5 text-[10px] text-subtle">
-              {instance.loader === 'vanilla'
-                ? `${t('loader.vanilla')} · Minecraft ${instance.mcVersion}`
-                : `${instance.loader} · Minecraft ${instance.mcVersion}`}
+              {t(LOADER_LABELS[instance.loader])} · Minecraft {instance.mcVersion}
             </p>
           </div>
         </div>

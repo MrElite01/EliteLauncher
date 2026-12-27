@@ -66,11 +66,26 @@ export async function loginElyAccount(
   return result.snapshot
 }
 
+const ensureInFlight = new Map<string, Promise<ElyTokens>>()
+const refreshInFlight = new Map<string, Promise<ElyTokens | null>>()
+
 /**
  * Проверяет и при необходимости обновляет токен Ely.by перед запуском игры.
  * При неудаче выбрасывает понятную ошибку, чтобы не запускать игру с битым токеном.
+ * Параллельные вызовы для одного аккаунта переиспользуют один запрос (single-flight).
  */
-export async function ensureElyAccountToken(accountId: string): Promise<ElyTokens> {
+export function ensureElyAccountToken(accountId: string): Promise<ElyTokens> {
+  const pending = ensureInFlight.get(accountId)
+  if (pending) return pending
+
+  const task = ensureElyAccountTokenInternal(accountId).finally(() => {
+    if (ensureInFlight.get(accountId) === task) ensureInFlight.delete(accountId)
+  })
+  ensureInFlight.set(accountId, task)
+  return task
+}
+
+async function ensureElyAccountTokenInternal(accountId: string): Promise<ElyTokens> {
   const account = getAccount(accountId)
   if (!account || account.type !== 'ely') {
     throw new AppException('ACCOUNTS_FAILED', 'Онлайн-аккаунт Ely.by не найден.')
@@ -113,7 +128,19 @@ async function validate(accessToken: string): Promise<boolean | null> {
   }
 }
 
-async function refresh(accountId: string, tokens: ElyTokens): Promise<ElyTokens | null> {
+function refresh(accountId: string, tokens: ElyTokens): Promise<ElyTokens | null> {
+  const pending = refreshInFlight.get(accountId)
+  if (pending) return pending
+
+  const task = performRefresh(accountId, tokens).finally(() => {
+    if (refreshInFlight.get(accountId) === task) refreshInFlight.delete(accountId)
+  })
+  refreshInFlight.set(accountId, task)
+  return task
+}
+
+async function performRefresh(accountId: string, tokens: ElyTokens): Promise<ElyTokens | null> {
+  let next: ElyTokens
   try {
     const response = await fetch(`${AUTH_SERVER}/auth/refresh`, {
       method: 'POST',
@@ -130,11 +157,23 @@ async function refresh(accountId: string, tokens: ElyTokens): Promise<ElyTokens 
     const accessToken = typeof data.accessToken === 'string' ? data.accessToken : ''
     const clientToken = typeof data.clientToken === 'string' ? data.clientToken : ''
     if (!accessToken || !clientToken) return null
-    const next = { accessToken, clientToken }
-    saveElyTokens(accountId, next)
-    return next
+    next = { accessToken, clientToken }
   } catch (error) {
     logger.warn('Не удалось обновить Ely-токен', error)
     return null
   }
+
+  // Сохранение нового токена — отдельный этап: ошибка записи на диск не должна
+  // выглядеть как «сессия истекла», иначе пользователь зря перелогинивается.
+  try {
+    saveElyTokens(accountId, next)
+  } catch (error) {
+    logger.error('Не удалось сохранить обновлённый Ely-токен', error)
+    throw new AppException(
+      'ACCOUNTS_FAILED',
+      'Не удалось сохранить обновлённую сессию Ely.by. Проверьте доступ к папке данных и попробуйте снова.',
+      error instanceof Error ? error.message : String(error),
+    )
+  }
+  return next
 }

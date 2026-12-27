@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react'
-import { AlertTriangle } from 'lucide-react'
 import type { DragEvent, MouseEvent } from 'react'
 import { INSTANCE_NAME_MAX_LENGTH } from '@shared/constants'
 import type { Instance } from '@shared/types/instance'
@@ -21,8 +20,6 @@ export function InstanceCard({
   size = 'small',
   dragging = false,
   fileHover = false,
-  modHover = false,
-  modDragActive = false,
   renaming = false,
   dropIndicator = false,
   onSelect,
@@ -33,9 +30,6 @@ export function InstanceCard({
   onFileDragOver,
   onFileDragLeave,
   onFileDrop,
-  onModDragOver,
-  onModDragLeave,
-  onModDrop,
   onRenameSubmit,
   onRenameCancel,
 }: {
@@ -47,8 +41,6 @@ export function InstanceCard({
   size?: CardSize
   dragging?: boolean
   fileHover?: boolean
-  modHover?: boolean
-  modDragActive?: boolean
   renaming?: boolean
   dropIndicator?: boolean
   onSelect: () => void
@@ -59,9 +51,6 @@ export function InstanceCard({
   onFileDragOver?: () => void
   onFileDragLeave?: () => void
   onFileDrop?: (files: FileList) => void
-  onModDragOver?: () => void
-  onModDragLeave?: () => void
-  onModDrop?: () => void
   onRenameSubmit?: (name: string) => void
   onRenameCancel?: () => void
 }) {
@@ -70,7 +59,6 @@ export function InstanceCard({
   const squareIcons = useSettingsStore((state) => state.settings.squareIcons)
   const [draftName, setDraftName] = useState(instance.name)
   const renameCancelled = useRef(false)
-  const hasIssues = instance.modIssues.length > 0
 
   const handleDragStart = (event: DragEvent<HTMLElement>): void => {
     event.dataTransfer.setData('text/plain', instance.id)
@@ -80,9 +68,6 @@ export function InstanceCard({
 
   const hasFiles = (event: DragEvent<HTMLElement>): boolean =>
     Array.from(event.dataTransfer.types).includes('Files')
-
-  const hasMod = (event: DragEvent<HTMLElement>): boolean =>
-    modDragActive || Array.from(event.dataTransfer.types).includes('application/x-elite-mod')
 
   useEffect(() => {
     if (!renaming) return
@@ -118,35 +103,17 @@ export function InstanceCard({
       onDragStart={handleDragStart}
       onDragEnd={() => onDragEnd?.()}
       onDragOver={(event) => {
-        if (hasMod(event)) {
-          event.preventDefault()
-          event.stopPropagation()
-          event.dataTransfer.dropEffect = 'copy'
-          onModDragOver?.()
-          return
-        }
         if (!hasFiles(event)) return
         event.preventDefault()
         event.stopPropagation()
         onFileDragOver?.()
       }}
       onDragLeave={(event) => {
-        if (hasMod(event)) {
-          const next = event.relatedTarget as Node | null
-          if (!next || !event.currentTarget.contains(next)) onModDragLeave?.()
-          return
-        }
         if (!hasFiles(event)) return
         const next = event.relatedTarget as Node | null
         if (!next || !event.currentTarget.contains(next)) onFileDragLeave?.()
       }}
       onDrop={(event) => {
-        if (hasMod(event)) {
-          event.preventDefault()
-          event.stopPropagation()
-          onModDrop?.()
-          return
-        }
         if (!hasFiles(event)) return
         event.preventDefault()
         event.stopPropagation()
@@ -172,22 +139,8 @@ export function InstanceCard({
             squareIcons ? 'rounded-none' : 'rounded-lg',
             dropIndicator && 'bg-control/10 ring-2 ring-control/70',
             fileHover && 'bg-control/10 ring-1 ring-control/50',
-            modHover && 'bg-control/10 ring-2 ring-control/60',
           )}
         >
-          <div className="absolute left-1 top-1 z-10 flex items-center gap-1">
-            {hasIssues && (
-              <span
-                title={instance.modIssues
-                  .map((issue) => `${issue.file}: ${issue.reason}`)
-                  .join('\n')}
-                className="text-warning"
-              >
-                <AlertTriangle size={10} />
-              </span>
-            )}
-          </div>
-
           <InstanceIcon size={style.icon} iconKey={instance.iconKey} />
 
           {instance.running && (

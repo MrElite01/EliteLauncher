@@ -7,6 +7,7 @@ function sameSettings(left: AppSettings, right: AppSettings): boolean {
   return (
     left.theme === right.theme &&
     left.language === right.language &&
+    left.syncMinecraftLanguage === right.syncMinecraftLanguage &&
     left.instancesDirectory === right.instancesDirectory &&
     left.defaultInstanceIcon === right.defaultInstanceIcon &&
     left.randomDefaultIcon === right.randomDefaultIcon &&

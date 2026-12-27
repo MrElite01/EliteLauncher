@@ -41,57 +41,75 @@ class Reader {
     return this.buffer.length - this.offset
   }
 
+  private ensure(length: number): void {
+    if (length < 0 || length > this.remaining) {
+      throw new Error('NBT: неожиданный конец файла')
+    }
+  }
+
   byte(): number {
-    if (this.remaining < 1) throw new Error('NBT: неожиданный конец файла')
+    this.ensure(1)
     return this.buffer[this.offset++]!
   }
 
   short(): number {
+    this.ensure(2)
     const value = this.buffer.readInt16BE(this.offset)
     this.offset += 2
     return value
   }
 
   ushort(): number {
+    this.ensure(2)
     const value = this.buffer.readUInt16BE(this.offset)
     this.offset += 2
     return value
   }
 
   int(): number {
+    this.ensure(4)
     const value = this.buffer.readInt32BE(this.offset)
     this.offset += 4
     return value
   }
 
   long(): bigint {
+    this.ensure(8)
     const value = this.buffer.readBigInt64BE(this.offset)
     this.offset += 8
     return value
   }
 
   float(): number {
+    this.ensure(4)
     const value = this.buffer.readFloatBE(this.offset)
     this.offset += 4
     return value
   }
 
   double(): number {
+    this.ensure(8)
     const value = this.buffer.readDoubleBE(this.offset)
     this.offset += 8
     return value
   }
 
   string(): string {
+    // Длина строки NBT — unsigned short (до 65535 байт UTF-8).
     const length = this.ushort()
     if (length === 0) return ''
+    if (length > MAX_STRING_BYTES) throw new Error('NBT: слишком длинная строка')
+    this.ensure(length)
     const value = this.buffer.toString('utf8', this.offset, this.offset + length)
     this.offset += length
     return value
   }
 
   bytes(length: number): Buffer {
-    if (this.remaining < length) throw new Error('NBT: неожиданный конец файла')
+    if (length < 0 || length > MAX_COLLECTION_LENGTH) {
+      throw new Error('NBT: некорректная длина массива или списка')
+    }
+    this.ensure(length)
     const value = this.buffer.subarray(this.offset, this.offset + length)
     this.offset += length
     return value
@@ -102,9 +120,19 @@ class Reader {
 const MAX_DEPTH = 512
 /** Разумный предел длины массива/списка, чтобы не выделять память вслепую. */
 const MAX_COLLECTION_LENGTH = 1_000_000
+/** Строки и имена в NBT ограничены 16-битной длиной (65535 байт). */
+const MAX_STRING_BYTES = 0xffff
+/** Предел размера входного файла и распакованного gzip (защита от gzip-бомб). */
+const MAX_INPUT_BYTES = 16 * 1024 * 1024
+const MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
 
 function assertLength(length: number, remaining: number, minBytes: number): void {
-  if (length < 0 || length > MAX_COLLECTION_LENGTH || length * minBytes > remaining) {
+  if (
+    !Number.isSafeInteger(length) ||
+    length < 0 ||
+    length > MAX_COLLECTION_LENGTH ||
+    length * minBytes > remaining
+  ) {
     throw new Error('NBT: некорректная длина массива или списка')
   }
 }
@@ -150,7 +178,13 @@ function readPayload(reader: Reader, type: number, depth = 0): NbtValue {
         const childType = reader.byte()
         if (childType === TAG_END) break
         const name = reader.string()
-        result[name] = readPayload(reader, childType, depth + 1)
+        // defineProperty не даёт ключу "__proto__" менять прототип результата.
+        Object.defineProperty(result, name, {
+          value: readPayload(reader, childType, depth + 1),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
       }
       return result
     }
@@ -177,8 +211,30 @@ function readPayload(reader: Reader, type: number, depth = 0): NbtValue {
 
 /** Читает NBT-документ. Поддерживает gzip и несжатый формат. */
 export function parseNbt(buffer: Buffer): NbtDocument {
+  if (buffer.length === 0) throw new Error('NBT: пустой файл')
+  if (buffer.length > MAX_INPUT_BYTES) throw new Error('NBT: слишком большой файл')
+
   const gzipped = buffer.length > 2 && buffer[0] === 0x1f && buffer[1] === 0x8b
-  const raw = gzipped ? gunzipSync(buffer) : buffer
+  let raw: Buffer
+  if (gzipped) {
+    try {
+      raw = gunzipSync(buffer, { maxOutputLength: MAX_UNCOMPRESSED_BYTES })
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      if (code === 'ERR_BUFFER_TOO_LARGE' || error instanceof RangeError) {
+        throw new Error('NBT: распакованный файл превышает допустимый размер')
+      }
+      throw new Error(
+        `NBT: не удалось распаковать gzip (${error instanceof Error ? error.message : String(error)})`,
+      )
+    }
+  } else {
+    raw = buffer
+  }
+  if (raw.length > MAX_UNCOMPRESSED_BYTES) {
+    throw new Error('NBT: распакованный файл превышает допустимый размер')
+  }
+
   const reader = new Reader(raw)
   const type = reader.byte()
   if (type !== TAG_COMPOUND) throw new Error('NBT: корневой тег не compound')
@@ -202,9 +258,12 @@ export function nbtString(value: NbtValue | undefined): string | undefined {
 
 function encodeString(value: string): Buffer {
   const bytes = Buffer.from(value, 'utf8')
+  if (bytes.length > MAX_STRING_BYTES) {
+    throw new Error('NBT: строка не помещается в 16-битную длину')
+  }
   const header = Buffer.alloc(2)
-  header.writeUInt16BE(Math.min(bytes.length, 0xffff), 0)
-  return Buffer.concat([header, bytes.subarray(0, 0xffff)])
+  header.writeUInt16BE(bytes.length, 0)
+  return Buffer.concat([header, bytes])
 }
 
 export function tagString(name: string, value: string): Buffer {

@@ -7,10 +7,9 @@ import {
   type MouseEvent,
   type ReactNode,
 } from 'react'
-import { ChevronDown, ChevronRight, Package, Plus, SearchX } from 'lucide-react'
+import { ChevronDown, ChevronRight, Plus, SearchX } from 'lucide-react'
 import { INSTANCE_NAME_MAX_LENGTH } from '@shared/constants'
-import type { ImportFileEntry, Instance } from '@shared/types/instance'
-import type { ModrinthSearchHit } from '@shared/types/modrinth'
+import type { ImportFileEntry, InspectedDropFile, Instance } from '@shared/types/instance'
 import type { CardSize } from '@shared/types/settings'
 import { useI18n } from '../i18n'
 import { CARD_SIZE_STYLES } from '../lib/cardSize'
@@ -23,7 +22,6 @@ import { cn } from '../lib/utils'
 import { buildJobMeta, createBuildTaskId, useBuildProgressStore } from '../store/buildProgress'
 import { useInstancesStore } from '../store/instances'
 import { useLaunchStore } from '../store/launch'
-import { useModLibraryStore } from '../store/modLibrary'
 import { useSettingsStore } from '../store/settings'
 import { notify } from '../store/notifications'
 import { useUiStore } from '../store/ui'
@@ -38,15 +36,11 @@ import {
   type ContextMenuState,
 } from '../components/instances/InstanceContextMenu'
 import { InstancePanel } from '../components/instances/InstancePanel'
-import { ModInstallModal } from '../components/instances/ModInstallModal'
 import { ResourceLibraryModal } from '../components/instances/ResourceLibraryModal'
-import { ModTargetsModal } from '../components/instances/ModTargetsModal'
-import { ResourceTargetsModal } from '../components/instances/ResourceTargetsModal'
 import {
-  PinnedModContextMenu,
-  type PinnedModMenuState,
-} from '../components/instances/PinnedModContextMenu'
-import { PinnedModRenameModal } from '../components/instances/PinnedModRenameModal'
+  ResourceTargetsModal,
+  type ResourceInstallTarget,
+} from '../components/instances/ResourceTargetsModal'
 import { ShaderSupportModal } from '../components/instances/ShaderSupportModal'
 
 interface GroupSectionData {
@@ -134,22 +128,6 @@ export function InstancesPage() {
     reason?: string
   } | null>(null)
   const [modSession, setModSession] = useState<{ instanceId: string } | null>(null)
-  const [modTargets, setModTargets] = useState<{
-    project: ModrinthSearchHit
-    initialInstanceIds: string[]
-  } | null>(null)
-  const [modConfirm, setModConfirm] = useState<{
-    project: ModrinthSearchHit
-    instanceIds: string[]
-  } | null>(null)
-  const [pinnedMenu, setPinnedMenu] = useState<PinnedModMenuState | null>(null)
-  const [renameMod, setRenameMod] = useState<ModrinthSearchHit | null>(null)
-  const [draggingMod, setDraggingMod] = useState<ModrinthSearchHit | null>(null)
-  const [modDropTargetId, setModDropTargetId] = useState<string | null>(null)
-  const draggingModRef = useRef<ModrinthSearchHit | null>(null)
-  const toggledPinned = useModLibraryStore((state) => state.togglePinned)
-  const renamePinned = useModLibraryStore((state) => state.renamePinned)
-  const pinnedMods = useModLibraryStore((state) => state.pinned)
 
   useEffect(() => {
     if (loaded || scanning) return
@@ -299,13 +277,16 @@ export function InstancesPage() {
   }
 
   /**
-   * Умная установка файлов: полностью совместимые копируются сразу, окно
-   * показывается только для конфликтов (версия, загрузчик, дубликат).
+   * Умная установка файлов: сначала проверяем поддержку шейдеров (загрузчик
+   * Iris/OptiFine), затем дубликаты пропускаются, а полностью совместимые
+   * файлы (включая файлы для другой версии Minecraft или формата ресурспака)
+   * копируются сразу. Окно показывается только для неизвестных/повреждённых
+   * архивов и несовместимого загрузчика модов.
    */
   const handleFileDrop = async (
     instance: Instance,
     files: FileList | File[],
-    options: { taskId?: string } = {},
+    options: { taskId?: string; force?: boolean } = {},
   ): Promise<void> => {
     setFileTargetId(null)
     const dropped = Array.from(files)
@@ -332,10 +313,21 @@ export function InstancesPage() {
         const classified = await ipc.instances.worldsClassify(droppedPaths).catch(() => null)
         if (classified && classified.worlds.length > 0) {
           const result = await ipc.instances.worldsImport(instance.id, classified.worlds)
-          notify.success(
-            t('instanceSettings.worldAddedTitle'),
-            t('instanceSettings.worldAddedDesc', { count: result.imported.length }),
-          )
+          if (result.imported.length > 0) {
+            notify.success(
+              t('instanceSettings.worldAddedTitle'),
+              t('instanceSettings.worldAddedDesc', { count: result.imported.length }),
+            )
+          }
+          if (result.failed && result.failed.length > 0) {
+            notify.error(
+              t('instanceSettings.worldAddFailedTitle'),
+              t('instanceSettings.worldAddFailedDesc', {
+                count: result.failed.length,
+                reason: result.failed[0]?.reason ?? '',
+              }),
+            )
+          }
           const worldPaths = new Set(classified.worlds)
           remaining = dropped.filter((file) => !worldPaths.has(ipc.instances.pathForFile(file)))
           if (remaining.length === 0) {
@@ -365,9 +357,13 @@ export function InstancesPage() {
         return
       }
 
-      // Шейдеры не работают без Iris/OptiFine: при первом шейдерпаке
-      // автоматически ставим подходящий шейдерный мод. Если его нет для
-      // этой версии — показываем окно и не устанавливаем шейдерпак.
+      const isProblem = (file: InspectedDropFile): boolean =>
+        hasDropProblem(file, instance, t, { ignoreLoader: options.force === true })
+
+      // Шейдеры не работают без Iris/OptiFine: при шейдерпаке автоматически
+      // ставим подходящий шейдерный мод. Если его нет для этой версии —
+      // показываем окно и не устанавливаем шейдерпак. Проверяем это до
+      // фильтрации дубликатов, чтобы предупреждение о загрузчике не терялось.
       const shaderFiles = inspected.filter((file) => file.kind === 'shader')
       if (shaderFiles.length > 0) {
         let supportReason: string | undefined
@@ -386,13 +382,26 @@ export function InstancesPage() {
         }
       }
 
+      // Уже установленные файлы (дубликаты) не копируем и не показываем в окне.
+      const skippedDuplicates = inspected.filter((file) => Boolean(file.duplicate)).length
+      if (skippedDuplicates > 0) {
+        inspected = inspected.filter((file) => !file.duplicate)
+        notify.info(
+          t('drop.duplicatesSkippedTitle'),
+          t('drop.duplicatesSkippedDesc', { count: skippedDuplicates }),
+        )
+        if (inspected.length === 0) return
+      }
+
       const texturepacks = inspected.filter((file) => file.kind === 'resourcepack')
       const others = inspected.filter((file) => file.kind !== 'resourcepack')
+      const plainTexturepacks = texturepacks.filter((file) => !isProblem(file))
+      const problemTexturepacks = texturepacks.filter((file) => isProblem(file))
 
-      if (texturepacks.length > 0) {
+      if (plainTexturepacks.length > 0) {
         const result = await ipc.instances.importFiles(
           instance.id,
-          texturepacks.map((file) => ({
+          plainTexturepacks.map((file) => ({
             path: file.path,
             kind: 'resourcepack' as const,
           })),
@@ -404,8 +413,8 @@ export function InstancesPage() {
         await refresh().catch(() => undefined)
       }
 
-      const plain = others.filter((file) => !hasDropProblem(file))
-      const problematic = others.filter((file) => hasDropProblem(file))
+      const plain = others.filter((file) => !isProblem(file))
+      const problematic = [...problemTexturepacks, ...others.filter((file) => isProblem(file))]
 
       if (plain.length > 0) {
         const result = await ipc.instances.importFiles(
@@ -457,27 +466,36 @@ export function InstancesPage() {
     shiftDropPrompt()
   }
 
-  /** Установка файлов, сброшенных на пустое место, в выбранные версии. */
-  const installResourceToInstances = async (instanceIds: string[]): Promise<void> => {
-    const files = resourceDrop
+  /** Установка выбранных файлов, сброшенных на пустое место, в выбранные версии. */
+  const installResourceToInstances = async (targets: ResourceInstallTarget[]): Promise<void> => {
+    const dropped = resourceDrop
     setResourceDrop(null)
-    if (!files || files.length === 0) return
-    const targets = instanceIds
-      .map((instanceId) =>
-        useInstancesStore.getState().instances.find((item) => item.id === instanceId),
-      )
-      .filter((instance): instance is Instance => Boolean(instance))
-    if (targets.length === 0) return
+    if (!dropped || dropped.length === 0) return
+    const resolved = targets
+      .map((target) => {
+        const instance = useInstancesStore
+          .getState()
+          .instances.find((item) => item.id === target.instanceId)
+        return instance && target.files.length > 0 ? { instance, files: target.files } : null
+      })
+      .filter((target): target is { instance: Instance; files: File[] } => target !== null)
+    if (resolved.length === 0) return
 
     // Все выбранные версии регистрируются в одном окне прогресса и ставятся
     // параллельно: каждая сборка и каждый ресурс получают свой контрол
     // паузы/отмены, а установка продолжается в фоне, даже если окно закрыть.
-    const tasks = targets.map((instance) => ({ instance, taskId: createBuildTaskId() }))
+    const tasks = resolved.map(({ instance, files }) => ({
+      instance,
+      files,
+      taskId: createBuildTaskId(),
+    }))
     useBuildProgressStore
       .getState()
       .enqueue(tasks.map(({ instance, taskId }) => buildJobMeta(taskId, instance)))
     await Promise.all(
-      tasks.map(({ instance, taskId }) => handleFileDrop(instance, files, { taskId })),
+      tasks.map(({ instance, files, taskId }) =>
+        handleFileDrop(instance, files, { taskId, force: true }),
+      ),
     )
   }
 
@@ -655,7 +673,7 @@ export function InstancesPage() {
   /** Нижнее пустое пространство под последней группой тоже принимает карточку. */
   const isBottomSpace = (event: DragEvent<HTMLDivElement>): boolean => {
     const target = event.target as HTMLElement
-    if (target.closest('section') || target.closest('[data-pinned-mods]')) return false
+    if (target.closest('section')) return false
     const last = event.currentTarget.querySelector('section:last-of-type')
     return Boolean(last && event.clientY > last.getBoundingClientRect().bottom)
   }
@@ -708,79 +726,6 @@ export function InstancesPage() {
       return
     }
     handleBottomDrop(event)
-  }
-
-  const openModTargets = (mod: ModrinthSearchHit, initialInstanceIds: string[] = []): void => {
-    setPinnedMenu(null)
-    setModTargets({ project: mod, initialInstanceIds })
-  }
-
-  const handlePinnedDragStart = (event: DragEvent<HTMLElement>, mod: ModrinthSearchHit): void => {
-    event.dataTransfer.effectAllowed = 'copy'
-    event.dataTransfer.setData('application/x-elite-mod', mod.projectId)
-    event.dataTransfer.setData('text/plain', mod.projectId)
-    setDraggingMod(mod)
-    draggingModRef.current = mod
-    setDraggingId(null)
-    draggingIdRef.current = null
-    setDraggingGroupKey(null)
-    draggingGroupRef.current = null
-    setCardDrop(null)
-    setModDropTargetId(null)
-  }
-
-  const handlePinnedDragEnd = (): void => {
-    setDraggingMod(null)
-    draggingModRef.current = null
-    setModDropTargetId(null)
-  }
-
-  const handleModDropOnInstance = async (instance: Instance): Promise<void> => {
-    const mod = draggingModRef.current
-    setDraggingMod(null)
-    draggingModRef.current = null
-    setModDropTargetId(null)
-    if (!mod) return
-
-    try {
-      const result = await ipc.mods.install(instance.id, mod.projectId)
-      await refresh().catch(() => undefined)
-      if (result.installed.length > 0) {
-        notify.success(t('mods.installSuccess'), mod.title)
-      } else {
-        notify.info(
-          t('mods.installSkipped'),
-          result.skipped[0]?.reason ?? t('mods.installSkippedDesc'),
-        )
-      }
-    } catch (error) {
-      notify.error(t('common.error'), describeError(error, t))
-    }
-  }
-
-  const handlePinnedContextMenu = (
-    event: MouseEvent<HTMLElement>,
-    mod: ModrinthSearchHit,
-  ): void => {
-    event.preventDefault()
-    event.stopPropagation()
-    setContext(null)
-    setGridMenu(null)
-    setGroupMenu(null)
-    setPinnedMenu({ projectId: mod.projectId, x: event.clientX, y: event.clientY })
-  }
-
-  const removePinnedMod = async (mod: ModrinthSearchHit): Promise<void> => {
-    try {
-      await toggledPinned(mod)
-    } catch (error) {
-      notify.error(t('common.error'), describeError(error, t))
-    }
-  }
-
-  const renamePinnedMod = async (projectId: string, title: string): Promise<void> => {
-    await renamePinned(projectId, title)
-    notify.success(t('mods.renamed'), title)
   }
 
   const renameInstance = async (instanceId: string, name: string): Promise<void> => {
@@ -875,8 +820,6 @@ export function InstancesPage() {
                       size={settings.cardSize}
                       dragging={draggingId === instance.id}
                       fileHover={fileTargetId === instance.id}
-                      modHover={modDropTargetId === instance.id}
-                      modDragActive={draggingMod !== null}
                       renaming={renamingId === instance.id}
                       dropIndicator={
                         cardDrop?.sectionKey === section.key && cardDrop.targetId === instance.id
@@ -892,11 +835,6 @@ export function InstancesPage() {
                         setFileTargetId((current) => (current === instance.id ? null : current))
                       }
                       onFileDrop={(files) => void handleFileDrop(instance, files)}
-                      onModDragOver={() => setModDropTargetId(instance.id)}
-                      onModDragLeave={() =>
-                        setModDropTargetId((current) => (current === instance.id ? null : current))
-                      }
-                      onModDrop={() => void handleModDropOnInstance(instance)}
                       onRenameSubmit={(name) => {
                         setRenamingId(null)
                         void renameInstance(instance.id, name)
@@ -918,30 +856,6 @@ export function InstancesPage() {
                   ))}
                 </GroupSection>
               ))}
-
-              {pinnedMods.length > 0 && (
-                <div data-pinned-mods className="rounded border border-border bg-bg/30 p-2">
-                  <div className="mb-1.5 flex items-center gap-2">
-                    <Package size={12} className="shrink-0 text-accent-soft" />
-                    <h2 className="truncate text-[11px] font-semibold uppercase tracking-wide text-muted">
-                      {t('mods.pinnedTitle')}
-                    </h2>
-                  </div>
-                  <div className="grid grid-cols-[repeat(auto-fill,96px)] gap-2">
-                    {pinnedMods.map((mod) => (
-                      <PinnedModCard
-                        key={mod.projectId}
-                        mod={mod}
-                        dragging={draggingMod?.projectId === mod.projectId}
-                        onOpen={() => openModTargets(mod)}
-                        onContextMenu={(event) => handlePinnedContextMenu(event, mod)}
-                        onDragStart={(event) => handlePinnedDragStart(event, mod)}
-                        onDragEnd={handlePinnedDragEnd}
-                      />
-                    ))}
-                  </div>
-                </div>
-              )}
 
               {(draggingGroupKey !== null || draggingId !== null) && (
                 <div
@@ -1019,7 +933,7 @@ export function InstancesPage() {
         <ResourceTargetsModal
           files={resourceDrop}
           onClose={() => setResourceDrop(null)}
-          onConfirm={(instanceIds) => void installResourceToInstances(instanceIds)}
+          onConfirm={(targets) => void installResourceToInstances(targets)}
         />
       )}
       <ShaderSupportModal
@@ -1032,34 +946,6 @@ export function InstancesPage() {
         instanceId={modSession?.instanceId ?? null}
         onClose={() => setModSession(null)}
         onInstalled={() => refresh()}
-      />
-      <ModTargetsModal
-        project={modTargets?.project ?? null}
-        initialInstanceIds={modTargets?.initialInstanceIds ?? []}
-        onClose={() => setModTargets(null)}
-        onConfirm={(instanceIds) => {
-          if (!modTargets) return
-          setModConfirm({ project: modTargets.project, instanceIds })
-          setModTargets(null)
-        }}
-      />
-      <ModInstallModal
-        project={modConfirm?.project ?? null}
-        instanceIds={modConfirm?.instanceIds ?? []}
-        onClose={() => setModConfirm(null)}
-        onInstalled={() => refresh()}
-      />
-      <PinnedModContextMenu
-        state={pinnedMenu}
-        onClose={() => setPinnedMenu(null)}
-        onInstall={(mod) => openModTargets(mod)}
-        onRename={(mod) => setRenameMod(mod)}
-        onRemove={(mod) => void removePinnedMod(mod)}
-      />
-      <PinnedModRenameModal
-        mod={renameMod}
-        onClose={() => setRenameMod(null)}
-        onSubmit={renamePinnedMod}
       />
     </div>
   )
@@ -1221,70 +1107,6 @@ function GroupSection({
         <div className="h-10" aria-hidden />
       )}
     </section>
-  )
-}
-
-function PinnedModCard({
-  mod,
-  dragging,
-  onOpen,
-  onContextMenu,
-  onDragStart,
-  onDragEnd,
-}: {
-  mod: ModrinthSearchHit
-  dragging: boolean
-  onOpen: () => void
-  onContextMenu: (event: MouseEvent<HTMLElement>) => void
-  onDragStart: (event: DragEvent<HTMLElement>) => void
-  onDragEnd: () => void
-}) {
-  const { t } = useI18n()
-
-  return (
-    <article
-      role="button"
-      tabIndex={0}
-      draggable
-      title={mod.title}
-      data-pinned-mod
-      data-project-id={mod.projectId}
-      onDoubleClick={onOpen}
-      onContextMenu={onContextMenu}
-      onDragStart={onDragStart}
-      onDragEnd={onDragEnd}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter') onOpen()
-      }}
-      className={cn(
-        'focus-ring group relative flex aspect-square w-full cursor-grab select-none flex-col items-center gap-0.5 overflow-hidden rounded border border-border bg-card p-1 text-left transition-colors hover:border-muted/50 hover:bg-elevated/70 active:cursor-grabbing',
-        dragging && 'opacity-40',
-      )}
-    >
-      <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden">
-        {mod.iconUrl ? (
-          <img
-            src={mod.iconUrl}
-            alt=""
-            draggable={false}
-            className="h-11 w-11 rounded object-cover"
-            loading="lazy"
-            onError={(event) => {
-              event.currentTarget.style.display = 'none'
-            }}
-          />
-        ) : (
-          <Package size={28} className="text-accent-soft" />
-        )}
-      </div>
-
-      <h3
-        className="line-clamp-2 w-full shrink-0 break-words text-center text-[11px] font-medium leading-[1.12] text-ellipsis text-fg/90 [overflow-wrap:anywhere]"
-        title={`${mod.title} — ${t('mods.pinnedHint')}`}
-      >
-        {mod.title}
-      </h3>
-    </article>
   )
 }
 

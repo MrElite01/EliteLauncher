@@ -8,7 +8,7 @@ import { minecraftDirectory } from './worlds'
 const IMAGE_FILE = /\.(png|jpe?g)$/i
 const MAX_ITEMS = 200
 const THUMB_WIDTH = 320
-const thumbCache = new Map<string, string>()
+const thumbCache = new Map<string, { thumb: string; width?: number; height?: number }>()
 
 function screenshotsDirectory(instanceId: string): string {
   return path.join(minecraftDirectory(instanceId), 'screenshots')
@@ -49,31 +49,34 @@ export async function listScreenshots(instanceId: string): Promise<InstanceScree
   const screenshots: InstanceScreenshot[] = []
 
   for (const file of files.slice(0, MAX_ITEMS)) {
-    const key = `${file.name}:${Math.round(file.mtime)}:${file.size}`
-    let thumb = thumbCache.get(key)
-    let width: number | undefined
-    let height: number | undefined
-
-    if (!thumb) {
+    // Ключ включает версию: одинаковые имя/размер/время в разных версиях —
+    // это разные снимки. Размеры храним вместе с превью, чтобы не терять их
+    // при попадании в кэш.
+    const key = `${instanceId}:${file.name}:${Math.round(file.mtime)}:${file.size}`
+    const cached = thumbCache.get(key)
+    let entry = cached
+    if (!entry) {
       const image = nativeImage.createFromPath(file.full)
       if (image.isEmpty()) continue
       const size = image.getSize()
-      width = size.width
-      height = size.height
       const resized =
         size.width > THUMB_WIDTH ? image.resize({ width: THUMB_WIDTH, quality: 'good' }) : image
-      thumb = resized.toDataURL()
+      entry = {
+        thumb: resized.toDataURL(),
+        width: size.width,
+        height: size.height,
+      }
       if (thumbCache.size > 300) thumbCache.clear()
-      thumbCache.set(key, thumb)
+      thumbCache.set(key, entry)
     }
 
     screenshots.push({
       name: file.name,
       size: file.size,
       modified: Math.round(file.mtime),
-      width,
-      height,
-      thumb,
+      width: entry.width,
+      height: entry.height,
+      thumb: entry.thumb,
     })
   }
 

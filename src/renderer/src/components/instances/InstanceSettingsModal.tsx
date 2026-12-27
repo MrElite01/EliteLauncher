@@ -38,6 +38,7 @@ import {
   LOADER_ORDER,
   type ContentKind,
   type ImportFileEntry,
+  type ImportWorldsResult,
   type Instance,
   type InstanceBuild,
   type InstanceContentFile,
@@ -276,7 +277,11 @@ export function InstanceSettingsModal() {
           javaPath: draft.javaPath.trim(),
           jvmArgs: draft.jvmArgs.trim(),
           gameArgs: draft.gameArgs.trim(),
-        }).catch(() => undefined)
+        }).catch((cause: unknown) => {
+          // Окно уже закрывается — ошибку сохранения показываем уведомлением,
+          // а не теряем молча.
+          notify.error(t('common.error'), describeError(cause, t))
+        })
       }
     }
     close()
@@ -784,6 +789,24 @@ function WorldsPanel({ instance }: { instance: Instance }) {
     }
   }
 
+  const notifyWorldsImported = (result: ImportWorldsResult): void => {
+    if (result.imported.length > 0) {
+      notify.success(
+        t('instanceSettings.worldAddedTitle'),
+        t('instanceSettings.worldAddedDesc', { count: result.imported.length }),
+      )
+    }
+    if (result.failed && result.failed.length > 0) {
+      notify.error(
+        t('instanceSettings.worldAddFailedTitle'),
+        t('instanceSettings.worldAddFailedDesc', {
+          count: result.failed.length,
+          reason: result.failed[0]?.reason ?? '',
+        }),
+      )
+    }
+  }
+
   const addWorlds = async (mode: 'archive' | 'folder'): Promise<void> => {
     setBusy('add')
     try {
@@ -795,10 +818,7 @@ function WorldsPanel({ instance }: { instance: Instance }) {
       const result = await ipc.instances.worldsImport(instance.id, paths)
       setWorlds(result.worlds)
       setArmedRemove(null)
-      notify.success(
-        t('instanceSettings.worldAddedTitle'),
-        t('instanceSettings.worldAddedDesc', { count: result.imported.length }),
-      )
+      notifyWorldsImported(result)
     } catch (error) {
       notify.error(t('common.error'), describeError(error, t))
     } finally {
@@ -822,10 +842,7 @@ function WorldsPanel({ instance }: { instance: Instance }) {
       const result = await ipc.instances.worldsImport(instance.id, classified.worlds)
       setWorlds(result.worlds)
       setArmedRemove(null)
-      notify.success(
-        t('instanceSettings.worldAddedTitle'),
-        t('instanceSettings.worldAddedDesc', { count: result.imported.length }),
-      )
+      notifyWorldsImported(result)
     } catch (error) {
       notify.error(t('common.error'), describeError(error, t))
     } finally {
@@ -2180,7 +2197,7 @@ function ResourceFileRow({
         <p className="truncate text-[11px] font-medium text-fg" title={file.name}>
           {file.name}
         </p>
-        <p className="text-[9px] text-subtle">{formatSize(file.size, language)}</p>
+        <p className="text-[9px] text-subtle">{formatBytes(file.size, language)}</p>
       </div>
       <IconButton
         label={deleteLabel}
@@ -2192,12 +2209,4 @@ function ResourceFileRow({
       </IconButton>
     </div>
   )
-}
-
-function formatSize(bytes: number, language: Language): string {
-  const units = language === 'ru' ? ['Б', 'КБ', 'МБ'] : ['B', 'KB', 'MB']
-  if (!Number.isFinite(bytes) || bytes <= 0) return `0 ${units[0]}`
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} ${units[2]}`
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} ${units[1]}`
-  return `${Math.round(bytes)} ${units[0]}`
 }

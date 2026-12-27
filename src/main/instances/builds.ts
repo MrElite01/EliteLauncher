@@ -4,6 +4,7 @@ import type { BuildFileEntry, InstanceBuild } from '@shared/types/instance'
 import { AppException } from '../utils/ipc'
 import { logger } from '../utils/logger'
 import { instancePath, readInstanceById } from './instanceScanner'
+import { moveFileWithFallback, writeFileAtomic } from './fsSafe'
 
 const BUILDS_FILE = 'builds.json'
 const MC_DIR = '.minecraft'
@@ -27,12 +28,14 @@ export async function addInstanceBuild(
   name: string,
   files: BuildFileEntry[],
   iconUrl?: string,
+  skipped?: string[],
 ): Promise<InstanceBuild> {
   // Несколько сборок могут устанавливаться в одну версию одновременно:
   // чтение и запись builds.json идут строго по очереди, иначе одна запись
   // перетрёт другую.
   return withBuildsLock(id, async () => {
     const data = await readBuilds(id)
+    const skippedInfo = normalizeSkipped(skipped)
     const build: InstanceBuild = {
       id: randomBuildId(),
       name: normalizeName(name, data.builds.length + 1),
@@ -40,6 +43,7 @@ export async function addInstanceBuild(
       enabled: true,
       files,
       ...(isSafeIconUrl(iconUrl) ? { iconUrl: iconUrl.trim() } : {}),
+      ...(skippedInfo.length > 0 ? { skipped: skippedInfo } : {}),
     }
     data.builds.unshift(build)
     await writeBuilds(id, data)
@@ -57,7 +61,7 @@ async function withBuildsLock<T>(id: string, task: () => Promise<T>): Promise<T>
   })
   const tail = previous.then(() => current)
   buildsLocks.set(id, tail)
-  await previous
+  await previous.catch(() => undefined)
   try {
     return await task()
   } finally {
@@ -74,67 +78,93 @@ export async function setInstanceBuildEnabled(
 ): Promise<InstanceBuild[]> {
   const id = requireId(rawId)
   const buildId = requireBuildId(rawBuildId)
-  const instance = await readInstanceById(id)
-  if (!instance) throw new AppException('INSTANCES_FAILED', 'Версия не найдена.')
+  return withBuildsLock(id, async () => {
+    const instance = await readInstanceById(id)
+    if (!instance) throw new AppException('INSTANCES_FAILED', 'Версия не найдена.')
 
-  const data = await readBuilds(id)
-  const build = data.builds.find((item) => item.id === buildId)
-  if (!build) throw new AppException('INSTANCES_FAILED', 'Сборка не найдена.')
-  if (build.enabled === enabled) return data.builds
+    const data = await readBuilds(id)
+    const build = data.builds.find((item) => item.id === buildId)
+    if (!build) throw new AppException('INSTANCES_FAILED', 'Сборка не найдена.')
+    if (build.enabled === enabled) return data.builds
 
-  const root = instancePath(id)
-  const live = path.join(root, MC_DIR)
-  // Файлы, которые нужны другой включённой сборке, трогать нельзя.
-  const otherEnabledKeys = new Set(
-    data.builds
-      .filter((item) => item.id !== build.id && item.enabled)
-      .flatMap((item) => item.files.map((file) => fileKey(file.path))),
-  )
+    const root = instancePath(id)
+    const live = path.join(root, MC_DIR)
+    // Файлы, которые нужны другой включённой сборке, трогать нельзя.
+    const otherEnabledKeys = new Set(
+      data.builds
+        .filter((item) => item.id !== build.id && item.enabled)
+        .flatMap((item) => item.files.map((file) => fileKey(file.path))),
+    )
+    const undo: Array<() => Promise<void>> = []
+    const cleanup: Array<() => Promise<void>> = []
+    const previousEnabled = build.enabled
 
-  if (enabled) {
-    const sourceRoot = disabledBuildPath(root, build.id)
-    for (const file of build.files) {
-      if (!isSafeRelative(file.path)) continue
-      const livePath = safeJoin(live, file.path)
-      const source = safeJoin(sourceRoot, file.path)
+    try {
+      if (enabled) {
+        const sourceRoot = disabledBuildPath(root, build.id)
+        for (const file of build.files) {
+          if (!isSafeRelative(file.path)) continue
+          const livePath = safeJoin(live, file.path)
+          const source = safeJoin(sourceRoot, file.path)
 
-      if (await exists(livePath)) {
-        // Живая копия уже есть (в том числе её вернула другая сборка) —
-        // скрытая копия этой сборки больше не нужна.
-        await fs.rm(source, { force: true }).catch(() => undefined)
-        continue
+          if (await exists(livePath)) {
+            // Живая копия уже есть (в том числе её вернула другая сборка) —
+            // скрытая копия этой сборки больше не нужна, но удалим её только
+            // после успешной записи builds.json.
+            cleanup.push(() => fs.rm(source, { force: true }).catch(() => undefined))
+            continue
+          }
+          if (await exists(source)) {
+            await moveFile(source, livePath)
+            undo.push(() => moveFile(livePath, source))
+            continue
+          }
+
+          // Файл мог остаться в скрытой папке другой сборки.
+          const otherCopy = await findDisabledCopy(root, data.builds, file.path, build.id)
+          if (otherCopy) {
+            await fs.mkdir(path.dirname(livePath), { recursive: true })
+            await fs.copyFile(otherCopy, livePath)
+            undo.push(() => fs.rm(livePath, { force: true }).catch(() => undefined))
+          }
+        }
+        build.enabled = true
+        cleanup.push(() =>
+          fs.rm(sourceRoot, { recursive: true, force: true }).catch(() => undefined),
+        )
+      } else {
+        const targetRoot = disabledBuildPath(root, build.id)
+        for (const file of build.files) {
+          if (!isSafeRelative(file.path)) continue
+          if (file.kind === 'saves') continue
+          // Другая сборка ещё использует этот файл — оставляем его в игре.
+          if (otherEnabledKeys.has(fileKey(file.path))) continue
+
+          const livePath = safeJoin(live, file.path)
+          const target = safeJoin(targetRoot, file.path)
+          if (await exists(livePath)) {
+            await moveFile(livePath, target)
+            undo.push(() => moveFile(target, livePath))
+          }
+        }
+        build.enabled = false
       }
-      if (await exists(source)) {
-        await moveFile(source, livePath)
-        continue
-      }
 
-      // Файл мог остаться в скрытой папке другой сборки.
-      const otherCopy = await findDisabledCopy(root, data.builds, file.path, build.id)
-      if (otherCopy) {
-        await fs.mkdir(path.dirname(livePath), { recursive: true })
-        await fs.copyFile(otherCopy, livePath)
+      await writeBuilds(id, data)
+    } catch (error) {
+      build.enabled = previousEnabled
+      for (const revert of undo.reverse()) {
+        await revert().catch((undoError: unknown) => {
+          logger.warn('Не удалось откатить перенос файлов сборки', undoError)
+        })
       }
+      throw error
     }
-    build.enabled = true
-    await fs.rm(sourceRoot, { recursive: true, force: true }).catch(() => undefined)
-  } else {
-    const targetRoot = disabledBuildPath(root, build.id)
-    for (const file of build.files) {
-      if (!isSafeRelative(file.path)) continue
-      if (file.kind === 'saves') continue
-      // Другая сборка ещё использует этот файл — оставляем его в игре.
-      if (otherEnabledKeys.has(fileKey(file.path))) continue
 
-      const livePath = safeJoin(live, file.path)
-      const target = safeJoin(targetRoot, file.path)
-      if (await exists(livePath)) await moveFile(livePath, target)
-    }
-    build.enabled = false
-  }
-
-  await writeBuilds(id, data)
-  return data.builds
+    // Метаданные уже сохранены: убираем ставшие лишними скрытые копии.
+    for (const task of cleanup) await task()
+    return data.builds
+  })
 }
 
 /**
@@ -148,58 +178,84 @@ export async function removeInstanceBuild(
 ): Promise<InstanceBuild[]> {
   const id = requireId(rawId)
   const buildId = requireBuildId(rawBuildId)
-  const instance = await readInstanceById(id)
-  if (!instance) throw new AppException('INSTANCES_FAILED', 'Версия не найдена.')
+  return withBuildsLock(id, async () => {
+    const instance = await readInstanceById(id)
+    if (!instance) throw new AppException('INSTANCES_FAILED', 'Версия не найдена.')
 
-  const data = await readBuilds(id)
-  const build = data.builds.find((item) => item.id === buildId)
-  if (!build) return data.builds
+    const data = await readBuilds(id)
+    const build = data.builds.find((item) => item.id === buildId)
+    if (!build) return data.builds
 
-  const root = instancePath(id)
-  const live = path.join(root, MC_DIR)
-  const disabled = disabledBuildPath(root, build.id)
-  const remaining = data.builds.filter((item) => item.id !== build.id)
+    const root = instancePath(id)
+    const live = path.join(root, MC_DIR)
+    const disabled = disabledBuildPath(root, build.id)
+    const remaining = data.builds.filter((item) => item.id !== build.id)
 
-  for (const file of build.files) {
-    if (!isSafeRelative(file.path)) continue
-    if (file.kind === 'saves') continue
+    // Сначала фиксируем удаление в builds.json: если запись не удалась,
+    // файлы и скрытые копии остаются нетронутыми.
+    data.builds = remaining
+    await writeBuilds(id, data)
 
-    const key = fileKey(file.path)
-    const refs = remaining.filter((item) => item.files.some((entry) => fileKey(entry.path) === key))
-    const enabledRefs = refs.filter((item) => item.enabled)
-    const livePath = safeJoin(live, file.path)
-    const ownDisabled = safeJoin(disabled, file.path)
+    for (const file of build.files) {
+      if (!isSafeRelative(file.path)) continue
+      if (file.kind === 'saves') continue
 
-    if (enabledRefs.length > 0) {
-      // Файл нужен включённой сборке — оставляем как есть.
-      continue
-    }
+      const key = fileKey(file.path)
+      const refs = remaining.filter((item) =>
+        item.files.some((entry) => fileKey(entry.path) === key),
+      )
+      const enabledRefs = refs.filter((item) => item.enabled)
+      const livePath = safeJoin(live, file.path)
+      const ownDisabled = safeJoin(disabled, file.path)
 
-    if (refs.length > 0) {
-      // Все остальные сборки выключены — прячем файл в их скрытую папку.
-      const targetBuild = refs[0]
-      if (!targetBuild) continue
-      const targetDisabled = safeJoin(disabledBuildPath(root, targetBuild.id), file.path)
-      if (await exists(livePath)) {
-        if (await exists(targetDisabled)) {
-          await fs.rm(livePath, { force: true }).catch(() => undefined)
-        } else {
-          await moveFile(livePath, targetDisabled)
-        }
-      } else if ((await exists(ownDisabled)) && !(await exists(targetDisabled))) {
-        await fs.mkdir(path.dirname(targetDisabled), { recursive: true })
-        await fs.copyFile(ownDisabled, targetDisabled)
+      if (enabledRefs.length > 0) {
+        // Файл нужен включённой сборке — оставляем как есть.
+        continue
       }
-      continue
+
+      try {
+        if (refs.length > 0) {
+          // Все остальные сборки выключены — прячем файл в их скрытую папку.
+          const targetBuild = refs[0]
+          if (!targetBuild) continue
+          const targetDisabled = safeJoin(disabledBuildPath(root, targetBuild.id), file.path)
+          if (build.enabled) {
+            if (await exists(livePath)) {
+              if (await exists(targetDisabled)) {
+                await fs.rm(livePath, { force: true }).catch(() => undefined)
+              } else {
+                await moveFile(livePath, targetDisabled)
+              }
+            } else if ((await exists(ownDisabled)) && !(await exists(targetDisabled))) {
+              await fs.mkdir(path.dirname(targetDisabled), { recursive: true })
+              await fs.copyFile(ownDisabled, targetDisabled)
+            }
+          } else if ((await exists(ownDisabled)) && !(await exists(targetDisabled))) {
+            // Удаляем выключенную сборку: её скрытая копия ещё может
+            // понадобиться другой выключенной сборке. Живой файл не трогаем.
+            await fs.mkdir(path.dirname(targetDisabled), { recursive: true })
+            await fs.copyFile(ownDisabled, targetDisabled)
+          }
+          continue
+        }
+
+        // Живой файл принадлежит сборке, только если она включена и файл
+        // числится за ней. У выключенной сборки в игре может лежать чужой
+        // (ручной или другой сборки) файл с тем же именем — его не удаляем.
+        if (build.enabled) {
+          await fs.rm(livePath, { force: true }).catch((error: unknown) => {
+            logger.warn('Не удалось удалить файл сборки', livePath, error)
+          })
+        }
+      } catch (error) {
+        logger.warn('Не удалось перенести общий файл удаляемой сборки', error)
+      }
     }
-
-    await fs.rm(livePath, { force: true }).catch(() => undefined)
-  }
-  await fs.rm(disabled, { recursive: true, force: true }).catch(() => undefined)
-
-  data.builds = remaining
-  await writeBuilds(id, data)
-  return data.builds
+    await fs.rm(disabled, { recursive: true, force: true }).catch((error: unknown) => {
+      logger.warn('Не удалось удалить скрытую папку сборки', disabled, error)
+    })
+    return data.builds
+  })
 }
 
 function fileKey(value: string): string {
@@ -221,28 +277,25 @@ export async function forgetBuildFile(rawId: unknown, rawPath: unknown): Promise
   }
 
   const key = fileKey(relative)
-  const data = await readBuilds(id)
-  let changed = false
-  for (const build of data.builds) {
-    const files = build.files.filter((file) => fileKey(file.path) !== key)
-    if (files.length !== build.files.length) {
-      build.files = files
-      changed = true
+  return withBuildsLock(id, async () => {
+    const data = await readBuilds(id)
+    let changed = false
+    for (const build of data.builds) {
+      const files = build.files.filter((file) => fileKey(file.path) !== key)
+      if (files.length !== build.files.length) {
+        build.files = files
+        changed = true
+      }
     }
-  }
-  if (changed) await writeBuilds(id, data)
-  return data.builds
+    if (changed) await writeBuilds(id, data)
+    return data.builds
+  })
 }
 
 async function moveFile(from: string, to: string): Promise<void> {
   await fs.mkdir(path.dirname(to), { recursive: true })
   await fs.rm(to, { force: true }).catch(() => undefined)
-  try {
-    await fs.rename(from, to)
-  } catch {
-    await fs.copyFile(from, to)
-    await fs.rm(from, { force: true }).catch(() => undefined)
-  }
+  await moveFileWithFallback(from, to)
 }
 
 /** Ищет копию файла в скрытых папках других сборок. */
@@ -269,7 +322,15 @@ function disabledBuildPath(root: string, buildId: string): string {
 
 async function readBuilds(id: string): Promise<StoredBuilds> {
   const file = path.join(instancePath(id), BUILDS_FILE)
-  const text = await fs.readFile(file, 'utf8').catch(() => '')
+  let text = ''
+  try {
+    text = await fs.readFile(file, 'utf8')
+  } catch (error) {
+    // Пустой список допустим только при отсутствии файла. Любая другая
+    // ошибка чтения не должна приводить к перезаписи существующих сборок.
+    if (isNotFound(error)) return { builds: [] }
+    throw error
+  }
   if (!text.trim()) return { builds: [] }
 
   try {
@@ -299,7 +360,8 @@ async function readBuilds(id: string): Promise<StoredBuilds> {
 async function backupCorruptFile(file: string): Promise<void> {
   const backup = `${file}.corrupt-${Date.now()}`
   await fs.copyFile(file, backup).catch((error: unknown) => {
-    logger.warn('Не удалось сохранить копию повреждённого builds.json', error)
+    logger.error('Не удалось сохранить копию повреждённого builds.json', error)
+    throw error
   })
 }
 
@@ -371,20 +433,7 @@ function kindFromPath(relative: string): BuildFileEntry['kind'] {
 
 async function writeBuilds(id: string, data: StoredBuilds): Promise<void> {
   const file = path.join(instancePath(id), BUILDS_FILE)
-  const temporary = `${file}.${process.pid}.tmp`
-  await fs.writeFile(temporary, JSON.stringify(data, null, 2), 'utf8')
-
-  try {
-    await fs.rename(temporary, file)
-  } catch {
-    // Windows не даёт переименовать поверх занятого файла. Копирование
-    // поверх не удаляет цель, поэтому при ошибке старые данные остаются.
-    await fs.copyFile(temporary, file).catch((error: unknown) => {
-      logger.warn('Не удалось атомарно записать builds.json', error)
-      throw error
-    })
-    await fs.rm(temporary, { force: true }).catch(() => undefined)
-  }
+  await writeFileAtomic(file, JSON.stringify(data, null, 2))
 }
 
 function normalizeBuild(value: unknown): InstanceBuild | null {
@@ -413,6 +462,7 @@ function normalizeBuild(value: unknown): InstanceBuild | null {
       })
     }
   }
+  const skipped = normalizeSkipped(raw.skipped)
   return {
     id: rawId,
     name: raw.name.slice(0, 60),
@@ -420,7 +470,29 @@ function normalizeBuild(value: unknown): InstanceBuild | null {
     enabled: raw.enabled !== false,
     files,
     ...(isSafeIconUrl(raw.iconUrl) ? { iconUrl: raw.iconUrl.trim() } : {}),
+    ...(skipped.length > 0 ? { skipped } : {}),
   }
+}
+
+function normalizeSkipped(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const text = item.trim()
+    if (!text) continue
+    const clamped = text.slice(0, 300)
+    if (seen.has(clamped)) continue
+    seen.add(clamped)
+    result.push(clamped)
+    if (result.length >= 200) break
+  }
+  return result
+}
+
+function isNotFound(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | null)?.code === 'ENOENT'
 }
 
 function isSafeIconUrl(value: unknown): value is string {

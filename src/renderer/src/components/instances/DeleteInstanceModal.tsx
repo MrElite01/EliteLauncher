@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Trash2 } from 'lucide-react'
 import { useI18n } from '../../i18n'
 import { describeError } from '../../lib/errors'
@@ -19,6 +19,13 @@ export function DeleteInstanceModal() {
   const installingIds = useLaunchStore((state) => state.installingIds)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  // Ошибка от предыдущей попытки не должна оставаться при открытии окна
+  // для другой версии или после его закрытия.
+  useEffect(() => {
+    setError(null)
+    setBusy(false)
+  }, [id])
 
   const instance = instances.find((item) => item.id === id) ?? null
   const instanceBusy =

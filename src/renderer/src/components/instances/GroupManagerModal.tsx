@@ -1,15 +1,9 @@
-import { useState, type DragEvent } from 'react'
+import { useRef, useState, type DragEvent } from 'react'
 import { Folder, FolderPlus, GripVertical, Inbox, Trash2 } from 'lucide-react'
 import { useI18n } from '../../i18n'
 import { describeError } from '../../lib/errors'
 import { formatInstancesCount } from '../../lib/format'
-import {
-  buildGroupEntries,
-  nextGroupOrder,
-  normalizeGroupEntries,
-  reorderGroupEntries,
-  type GroupDropPosition,
-} from '../../lib/groupOrder'
+import { buildGroupEntries, nextGroupOrder, normalizeGroupEntries } from '../../lib/groupOrder'
 import { useInstancesStore } from '../../store/instances'
 import { notify } from '../../store/notifications'
 import { useSettingsStore } from '../../store/settings'
@@ -33,10 +27,7 @@ export function GroupManagerModal() {
   const [deleteId, setDeleteId] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
   const [draggingKey, setDraggingKey] = useState<string | null>(null)
-  const [dragOver, setDragOver] = useState<{
-    key: string
-    position: GroupDropPosition
-  } | null>(null)
+  const lastSwapTargetRef = useRef<string | null>(null)
 
   const entries = buildGroupEntries(settings.groups, settings.ungroupedOrder, t('groups.ungrouped'))
   const customGroups = [...settings.groups].sort((a, b) => a.order - b.order)
@@ -104,14 +95,25 @@ export function GroupManagerModal() {
     }
   }
 
-  const reorder = async (
-    draggedKey: string,
-    targetKey: string,
-    position: GroupDropPosition,
-  ): Promise<void> => {
+  /** Меняет две группы местами — направление и точка наведения не важны. */
+  const swapGroups = async (draggedKey: string, targetKey: string): Promise<void> => {
     if (draggedKey === targetKey) return
-    const result = reorderGroupEntries(entries, draggedKey, targetKey, position)
-    if (!result) return
+    const current = useSettingsStore.getState().settings
+    const currentEntries = buildGroupEntries(
+      current.groups,
+      current.ungroupedOrder,
+      t('groups.ungrouped'),
+    )
+    const draggedIndex = currentEntries.findIndex((entry) => entry.key === draggedKey)
+    const targetIndex = currentEntries.findIndex((entry) => entry.key === targetKey)
+    if (draggedIndex < 0 || targetIndex < 0) return
+    const next = [...currentEntries]
+    const draggedEntry = next[draggedIndex]
+    const targetEntry = next[targetIndex]
+    if (!draggedEntry || !targetEntry) return
+    next[draggedIndex] = targetEntry
+    next[targetIndex] = draggedEntry
+    const result = normalizeGroupEntries(next)
     try {
       await update({ groups: result.groups, ungroupedOrder: result.ungroupedOrder })
     } catch (cause) {
@@ -122,6 +124,7 @@ export function GroupManagerModal() {
   const handleDragStart = (event: DragEvent<HTMLElement>, key: string): void => {
     event.dataTransfer.effectAllowed = 'move'
     event.dataTransfer.setData('text/plain', key)
+    lastSwapTargetRef.current = null
     setDraggingKey(key)
   }
 
@@ -129,39 +132,19 @@ export function GroupManagerModal() {
     if (draggingKey === null) return
     event.preventDefault()
     event.dataTransfer.dropEffect = 'move'
-    const rect = event.currentTarget.getBoundingClientRect()
-    const position: GroupDropPosition =
-      event.clientY > rect.top + rect.height / 2 ? 'after' : 'before'
-    setDragOver({ key, position })
-  }
-
-  const handleDragLeave = (event: DragEvent<HTMLElement>, key: string): void => {
-    const next = event.relatedTarget as Node | null
-    if (!next || !event.currentTarget.contains(next)) {
-      setDragOver((current) => (current?.key === key ? null : current))
+    if (key === draggingKey) {
+      lastSwapTargetRef.current = null
+      return
     }
+    if (lastSwapTargetRef.current === key) return
+    lastSwapTargetRef.current = key
+    void swapGroups(draggingKey, key)
   }
 
-  const handleDrop = (event: DragEvent<HTMLElement>, targetKey: string): void => {
+  const handleDrop = (event: DragEvent<HTMLElement>): void => {
     event.preventDefault()
-    if (draggingKey !== null) {
-      const rect = event.currentTarget.getBoundingClientRect()
-      const position: GroupDropPosition =
-        event.clientY > rect.top + rect.height / 2 ? 'after' : 'before'
-      void reorder(draggingKey, targetKey, position)
-    }
     setDraggingKey(null)
-    setDragOver(null)
-  }
-
-  const moveToEnd = (): void => {
-    if (draggingKey === null) return
-    const last = entries.at(-1)
-    if (last && last.key !== draggingKey) {
-      void reorder(draggingKey, last.key, 'after')
-    }
-    setDraggingKey(null)
-    setDragOver(null)
+    lastSwapTargetRef.current = null
   }
 
   return (
@@ -227,18 +210,13 @@ export function GroupManagerModal() {
                 onDragStart={(event) => handleDragStart(event, entry.key)}
                 onDragEnd={() => {
                   setDraggingKey(null)
-                  setDragOver(null)
+                  lastSwapTargetRef.current = null
                 }}
                 onDragOver={(event) => handleDragOver(event, entry.key)}
-                onDragLeave={(event) => handleDragLeave(event, entry.key)}
-                onDrop={(event) => handleDrop(event, entry.key)}
+                onDrop={handleDrop}
                 className={[
                   'overflow-hidden rounded border bg-card transition-colors',
-                  dragOver?.key === entry.key && draggingKey !== entry.key
-                    ? dragOver.position === 'before'
-                      ? 'border-control/60 border-t-2 border-t-control bg-control/[0.06]'
-                      : 'border-control/60 border-b-2 border-b-control bg-control/[0.06]'
-                    : 'border-border',
+                  'border-border',
                   draggingKey === entry.key ? 'opacity-50' : '',
                 ].join(' ')}
               >
@@ -291,31 +269,6 @@ export function GroupManagerModal() {
               </div>
             )
           })}
-
-          {draggingKey !== null && (
-            <div
-              onDragOver={(event) => {
-                event.preventDefault()
-                event.dataTransfer.dropEffect = 'move'
-                setDragOver({ key: '__end__', position: 'after' })
-              }}
-              onDragLeave={(event) => {
-                const next = event.relatedTarget as Node | null
-                if (!next || !event.currentTarget.contains(next)) {
-                  setDragOver((current) => (current?.key === '__end__' ? null : current))
-                }
-              }}
-              onDrop={(event) => {
-                event.preventDefault()
-                moveToEnd()
-              }}
-              className={[
-                'h-8 rounded border border-transparent transition-colors',
-                dragOver?.key === '__end__' ? 'border-control/40 bg-control/[0.05]' : '',
-              ].join(' ')}
-              aria-label={t('groups.dropAtEnd')}
-            />
-          )}
         </div>
 
         <p className="text-[10px] leading-relaxed text-subtle">{t('groups.dragHint')}</p>

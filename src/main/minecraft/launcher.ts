@@ -2,6 +2,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { app } from 'electron'
 import type {
   GameCrashInfo,
@@ -36,6 +37,11 @@ import {
 } from './cancel'
 import { ensureJava } from './java'
 import { installGame, isRuleAllowed, type ArgumentEntry, type InstalledGame } from './installer'
+import {
+  resolveMinecraftLanguage,
+  supportsLanguageArgument,
+  syncMinecraftLanguage,
+} from './gameLanguage'
 
 /**
  * Небольшой Java-загрузчик из ресурсов лаунчера. Он отдаёт OptiFine
@@ -106,7 +112,16 @@ interface ActiveGame {
   logPath: string
   stdoutBuffer: string
   stderrBuffer: string
-  /** Завершается, когда finalizeGame дописал статистику и закрыл лог. */
+  stdoutDecoder: StringDecoder
+  stderrDecoder: StringDecoder
+  /** Сбрасывает декодеры и недописанные строки лога (вызывается один раз). */
+  flushLogs?: () => void
+  /** Единственный промис финализации: дубли вызовов ждут его завершения. */
+  finalizePromise: Promise<void> | null
+  /** Уже запрошена финализация (exit/close/error). */
+  finalizeScheduled: boolean
+  /** Буферы логов уже сброшены в поток. */
+  logsFlushed: boolean
   finalizeDone: Promise<void>
   finalizeDoneResolve: () => void
 }
@@ -213,7 +228,11 @@ export async function launchGame(
       )
       assertNotCancelled(current)
 
-      await ensureRussianLanguage(minecraftDirectory, instance.mcVersion)
+      const minecraftLanguage = resolveMinecraftLanguage(
+        settings.language,
+        settings.syncMinecraftLanguage,
+      )
+      await syncMinecraftLanguage(minecraftDirectory, instance.mcVersion, minecraftLanguage)
       // Аргумент --fullscreen не все версии применяют к уже существующему
       // options.txt, поэтому синхронизируем значение напрямую.
       await syncFullscreenOption(minecraftDirectory, settings.defaultFullscreen)
@@ -227,6 +246,7 @@ export async function launchGame(
         account,
         minecraftDirectory,
         launchOptions.server,
+        minecraftLanguage,
       )
       report('launching', 98, java.path)
 
@@ -235,6 +255,29 @@ export async function launchGame(
         logger.warn('Не удалось сохранить время запуска', error)
       })
 
+      // Лог открываем ДО spawn: после spawn не должно быть ни одного await до
+      // навешивания обработчиков exit/error. Иначе мгновенно упавший процесс
+      // успевает выйти до подписки, и active навсегда остаётся занятым.
+      const logDirectory = path.join(instancePath(instanceId), 'logs')
+      await fsp.mkdir(logDirectory, { recursive: true }).catch(() => undefined)
+      const logPath = path.join(logDirectory, 'latest-launch.log')
+      assertNotCancelled(current)
+      if (current.cancellation.signal.aborted) throw new LaunchCancelledError()
+
+      const logStream = fs.createWriteStream(logPath, {
+        flags: 'w',
+      })
+      // Ошибка записи лога (нет места, файл занят) не должна ронять main-процесс.
+      logStream.on('error', (error) => {
+        logger.warn('Не удалось записать лог запуска Minecraft', error)
+      })
+
+      // Последняя точка отмены перед spawn. Дальше всё выполняется синхронно,
+      // поэтому отмена не может «проскочить» между проверкой и spawn.
+      if (current.cancelled || current.cancellation.signal.aborted) {
+        logStream.destroy()
+        throw new LaunchCancelledError()
+      }
       const gameJava = gameJavaExecutable(java.path)
       const legacyLwjgl = !installed.versionJson.arguments?.jvm?.length
       const child = spawn(gameJava, args, {
@@ -252,17 +295,13 @@ export async function launchGame(
             ? { ...process.env, APPDATA: instancePath(instanceId) }
             : process.env,
       })
-
-      const logDirectory = path.join(instancePath(instanceId), 'logs')
-      await fsp.mkdir(logDirectory, { recursive: true }).catch(() => undefined)
-      const logPath = path.join(logDirectory, 'latest-launch.log')
-      const logStream = fs.createWriteStream(logPath, {
-        flags: 'w',
-      })
-      // Ошибка записи лога (нет места, файл занят) не должна ронять main-процесс.
-      logStream.on('error', (error) => {
-        logger.warn('Не удалось записать лог запуска Minecraft', error)
-      })
+      if (current.cancelled || current.cancellation.signal.aborted) {
+        // Отмена пришла ровно в момент spawn (например, из синхронного
+        // обработчика выше): игру запускать нельзя.
+        child.kill()
+        logStream.destroy()
+        throw new LaunchCancelledError()
+      }
 
       let resolveFinalize: () => void = () => undefined
       const finalizeDone = new Promise<void>((resolve) => {
@@ -281,6 +320,11 @@ export async function launchGame(
         logPath,
         stdoutBuffer: '',
         stderrBuffer: '',
+        stdoutDecoder: new StringDecoder('utf8'),
+        stderrDecoder: new StringDecoder('utf8'),
+        finalizePromise: null,
+        finalizeScheduled: false,
+        logsFlushed: false,
         finalizeDone,
         finalizeDoneResolve: resolveFinalize,
       }
@@ -295,7 +339,7 @@ export async function launchGame(
         logger.warn('Не удалось сохранить статистику запуска', error)
       }
 
-      attachLogs(game, sink, () => {
+      const onReady = (): void => {
         if (game.ready || game.finalized || game.stopping) return
         game.ready = true
         if (game.readyTimer) {
@@ -309,28 +353,48 @@ export async function launchGame(
           percent: 100,
           detail: `PID ${child.pid ?? '—'}`,
         })
-      })
+      }
+      // Подписки на stdout/stderr и exit/error навешиваются синхронно сразу
+      // после spawn — до первого await.
+      attachLogs(game, sink, onReady)
       game.readyTimer = setTimeout(() => {
         if (game.ready || game.finalized || game.stopping) return
-        game.ready = true
         game.readyTimer = null
-        hideLauncherForGame()
-        sink.onProgress({
-          instanceId,
-          stage: 'running',
-          percent: 100,
-          detail: `PID ${child.pid ?? '—'}`,
-        })
+        onReady()
       }, GAME_READY_FALLBACK_MS)
+
+      const finishGame = (code: number | null, forcedCrash: GameCrashInfo | undefined): void => {
+        if (game.finalizePromise) return
+        game.finalizeScheduled = true
+        game.finalizePromise = (async () => {
+          // Дожидаемся, пока дочерние потоки отдадут весь вывод и закроются
+          // (с ограничением, чтобы не зависнуть на grandchildren-процессах).
+          await waitForChildStreams(game.child, 1500)
+          if (game.readyTimer) {
+            clearTimeout(game.readyTimer)
+            game.readyTimer = null
+          }
+          await finalizeGame(game, code, sink, forcedCrash)
+        })().finally(() => game.finalizeDoneResolve())
+        // Исключения финализации не должны превращаться в unhandled rejection.
+        void game.finalizePromise.catch((error: unknown) => {
+          logger.warn('Ошибка финализации запуска Minecraft', error)
+        })
+      }
       child.once('error', (error) => {
         logger.error('Не удалось запустить Java', error)
-        void finalizeGame(game, null, sink, {
+        finishGame(null, {
           kind: 'java-missing',
           details: error.message,
-        }).finally(game.finalizeDoneResolve)
+        })
       })
       child.once('exit', (code) => {
-        void finalizeGame(game, code, sink, undefined).finally(game.finalizeDoneResolve)
+        finishGame(code, undefined)
+      })
+      // close гарантирует закрытие stdio; если exit уже запустил финализацию,
+      // повторный вызов — no-op.
+      child.once('close', (code) => {
+        finishGame(code, undefined)
       })
 
       void updateInstance(instanceId, { lastLaunch: startedAt }).catch((error: unknown) => {
@@ -514,7 +578,17 @@ export async function shutdownGames(): Promise<void> {
 
   // Даём finalizeGame дописать статистику и закрыть лог, но не держим
   // завершение лаунчера бесконечно, если игра почему-то не ответила.
-  await Promise.race([game.finalizeDone, new Promise<void>((resolve) => setTimeout(resolve, 5000))])
+  await Promise.race([game.finalizeDone, new Promise<void>((resolve) => setTimeout(resolve, 7000))])
+}
+
+/** Останавливает все игры и ждёт завершения финализации (для удаления/выхода). */
+export async function stopAllGamesAndWait(timeoutMs = 10_000): Promise<void> {
+  let timer: NodeJS.Timeout | null = null
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, Math.max(0, timeoutMs))
+  })
+  await Promise.race([shutdownGames(), timeout])
+  if (timer) clearTimeout(timer)
 }
 
 /** Есть ли запущенная игра или активная установка/подготовка запуска. */
@@ -544,44 +618,6 @@ function activeLaunchOperation(): GameOperation | null {
 function assertNotCancelled(token: { cancelled: boolean }): void {
   if (token.cancelled) {
     throw new LaunchCancelledError()
-  }
-}
-
-/**
- * При первом запуске включаем русский язык, но не перезаписываем выбор игрока:
- * параметр добавляется только если файла нет или в нём нет строки lang:.
- *
- * До 1.6 языковые файлы лежат не в assets, а в jar, и русского там нет:
- * lang:ru_ru приводит к NullPointerException при старте. Для таких версий
- * просто убираем строку языка, оставляя английский по умолчанию.
- */
-async function ensureRussianLanguage(gameDirectory: string, mcVersion: string): Promise<void> {
-  try {
-    const optionsPath = path.join(gameDirectory, 'options.txt')
-    let content = ''
-    try {
-      content = await fsp.readFile(optionsPath, 'utf8')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    }
-
-    if (!supportsLanguageArgument(mcVersion)) {
-      if (!/^lang:/m.test(content)) return
-      const cleaned = content
-        .split(/\r?\n/)
-        .filter((line) => !line.startsWith('lang:'))
-        .join('\n')
-      await fsp.writeFile(optionsPath, cleaned, 'utf8')
-      return
-    }
-
-    if (/^lang:/m.test(content)) return
-
-    await fsp.mkdir(gameDirectory, { recursive: true })
-    const separator = content.length > 0 && !content.endsWith('\n') ? '\n' : ''
-    await fsp.writeFile(optionsPath, `${content}${separator}lang:ru_ru\n`, 'utf8')
-  } catch (error) {
-    logger.warn('Не удалось подготовить русский язык в options.txt', error)
   }
 }
 
@@ -652,7 +688,8 @@ function buildLaunchArguments(
   settings: ReturnType<typeof getSettings>,
   account: LaunchAccount,
   gameDirectory: string,
-  server?: string,
+  server: string | undefined,
+  minecraftLanguage: string,
 ): string[] {
   const version = installed.versionJson
   if (!version.mainClass) {
@@ -782,7 +819,7 @@ function buildLaunchArguments(
   // дублируется аргументом запуска — он работает для всех версий 1.6+.
   // В 1.5.2 русского языка в jar нет, и --lang приводит к падению.
   if (supportsLanguageArgument(instance.mcVersion)) {
-    ensureArgumentPair(gameArgs, '--lang', 'ru_ru')
+    ensureArgumentPair(gameArgs, '--lang', minecraftLanguage)
   }
 
   if (server?.trim()) {
@@ -859,16 +896,6 @@ function splitServerAddress(value: string): { host: string; port?: string } {
   return { host: trimmed }
 }
 
-/** Есть ли у версии языковые файлы в assets (Minecraft 1.6+). */
-function supportsLanguageArgument(mcVersion: string): boolean {
-  if (/^[ab]\d/i.test(mcVersion)) return false
-  const match = /^(\d+)\.(\d+)/.exec(mcVersion)
-  if (!match?.[1] || !match[2]) return false
-  const major = Number(match[1])
-  const minor = Number(match[2])
-  return major > 1 || (major === 1 && minor >= 6)
-}
-
 function resolveArguments(
   entries: ArgumentEntry[] | undefined,
   replacements: Record<string, string>,
@@ -938,27 +965,85 @@ function splitArguments(value: string): string[] {
   return result
 }
 
-function attachLogs(game: ActiveGame, sink: GameEventSink, onReady: () => void): void {
-  const handle = (chunk: Buffer | string, stream: 'stdout' | 'stderr'): void => {
-    const key = stream === 'stdout' ? 'stdoutBuffer' : 'stderrBuffer'
-    const combined = `${game[key]}${chunk.toString()}`
-    const lines = combined.split(/\r?\n/)
-    game[key] = lines.pop() ?? ''
-
-    for (const line of lines) {
-      const trimmed = line.trimEnd()
-      if (!trimmed) continue
-      sink.onLog({ instanceId: game.instance.id, line: trimmed.slice(0, 5000), stream })
-      game.logStream.write(`${trimmed}\n`)
-      console.log(`[Minecraft ${game.instance.name}] ${trimmed}`)
-
-      // Загрузчики и сама игра пишут эту строку при создании окна/контекста.
-      if (!game.ready && GAME_READY_PATTERN.test(trimmed)) onReady()
+function waitForStreamEnd(stream: NodeJS.ReadableStream | null | undefined): Promise<void> {
+  const readable = stream as
+    (NodeJS.ReadableStream & { readableEnded?: boolean; destroyed?: boolean }) | null | undefined
+  if (!readable || readable.readableEnded || readable.destroyed) return Promise.resolve()
+  return new Promise((resolve) => {
+    const done = (): void => {
+      readable.removeListener('end', done)
+      readable.removeListener('close', done)
+      readable.removeListener('error', done)
+      resolve()
     }
+    readable.once('end', done)
+    readable.once('close', done)
+    readable.once('error', done)
+  })
+}
+
+/** Ждёт закрытия stdout/stderr процесса, но не дольше timeoutMs. */
+async function waitForChildStreams(child: ChildProcess, timeoutMs: number): Promise<void> {
+  const streams = Promise.all([waitForStreamEnd(child.stdout), waitForStreamEnd(child.stderr)])
+  let timer: NodeJS.Timeout | null = null
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, timeoutMs)
+  })
+  await Promise.race([streams, timeout])
+  if (timer) clearTimeout(timer)
+}
+
+function attachLogs(game: ActiveGame, sink: GameEventSink, onReady: () => void): void {
+  const emitLine = (line: string, stream: 'stdout' | 'stderr'): void => {
+    const trimmed = line.trimEnd()
+    if (!trimmed) return
+    sink.onLog({ instanceId: game.instance.id, line: trimmed.slice(0, 5000), stream })
+    game.logStream.write(`${trimmed}\n`)
+    console.log(`[Minecraft ${game.instance.name}] ${trimmed}`)
+
+    // Загрузчики и сама игра пишут эту строку при создании окна/контекста.
+    if (!game.ready && GAME_READY_PATTERN.test(trimmed)) onReady()
+  }
+
+  const appendText = (gameState: ActiveGame, text: string, stream: 'stdout' | 'stderr'): void => {
+    if (!text) return
+    const key = stream === 'stdout' ? 'stdoutBuffer' : 'stderrBuffer'
+    const combined = `${gameState[key]}${text}`
+    const lines = combined.split(/\r?\n/)
+    gameState[key] = lines.pop() ?? ''
+    for (const line of lines) emitLine(line, stream)
+  }
+
+  game.stdoutDecoder = new StringDecoder('utf8')
+  game.stderrDecoder = new StringDecoder('utf8')
+
+  const handle = (chunk: Buffer | string, stream: 'stdout' | 'stderr'): void => {
+    const decoder = stream === 'stdout' ? game.stdoutDecoder : game.stderrDecoder
+    const text = typeof chunk === 'string' ? chunk : decoder.write(chunk)
+    appendText(game, text, stream)
   }
 
   game.child.stdout?.on('data', (chunk: Buffer) => handle(chunk, 'stdout'))
   game.child.stderr?.on('data', (chunk: Buffer) => handle(chunk, 'stderr'))
+
+  // Финальный декодер и недописанная строка без перевода строки не должны
+  // теряться: это часто и есть последняя строка краша.
+  game.flushLogs = (): void => {
+    if (game.logsFlushed) return
+    game.logsFlushed = true
+    const tailOut = game.stdoutDecoder.end()
+    const tailErr = game.stderrDecoder.end()
+    appendText(game, tailOut, 'stdout')
+    appendText(game, tailErr, 'stderr')
+    if (game.stdoutBuffer) {
+      emitLine(game.stdoutBuffer, 'stdout')
+      game.stdoutBuffer = ''
+    }
+    if (game.stderrBuffer) {
+      emitLine(game.stderrBuffer, 'stderr')
+      game.stderrBuffer = ''
+    }
+  }
 }
 
 async function finalizeGame(
@@ -973,6 +1058,29 @@ async function finalizeGame(
     clearTimeout(game.readyTimer)
     game.readyTimer = null
   }
+
+  // Сначала сбрасываем декодеры/хвост лога и закрываем файл, чтобы анализ
+  // краша видел полный лог, а не только то, что успело попасть на диск.
+  try {
+    game.flushLogs?.()
+  } catch (error) {
+    logger.warn('Не удалось сбросить буфер лога Minecraft', error)
+  }
+  await new Promise<void>((resolve) => {
+    let settled = false
+    const done = (): void => {
+      if (settled) return
+      settled = true
+      resolve()
+    }
+    try {
+      game.logStream.end(done)
+    } catch {
+      done()
+      return
+    }
+    setTimeout(done, 1500)
+  })
 
   if (game.startedAt && Date.now() - game.startedAt < 3000 && !game.stopping) {
     // Процесс умер почти сразу — почти наверняка ошибка Java/аргументов.
@@ -1001,11 +1109,8 @@ async function finalizeGame(
   if (active === game) active = null
   setGameRunning(false)
 
-  // Сначала закрываем лог и отдаём событие выхода, иначе app.quit()
-  // оборвёт запись и renderer не узнает о завершении/краше игры.
-  await new Promise<void>((resolve) => {
-    game.logStream.end(resolve)
-  })
+  // Лог уже закрыт; отдаём событие выхода, иначе app.quit() оборвёт запись
+  // и renderer не узнает о завершении/краше игры.
   sink.onExit({
     instanceId: game.instance.id,
     exitCode,

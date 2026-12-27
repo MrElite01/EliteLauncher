@@ -9,6 +9,12 @@ import { INSTANCE_NAME_MAX_LENGTH } from '@shared/constants'
 import { AppException } from '../utils/ipc'
 import { extractZip } from '../minecraft/archive'
 import { instancePath, listInstances, readInstanceById } from './instanceScanner'
+import {
+  isWindowsReservedName,
+  moveDirectoryWithFallback,
+  moveFileWithFallback,
+  uniqueTempPath,
+} from './fsSafe'
 
 const CFG_FILE = 'instance.cfg'
 const MC_DIR = '.minecraft'
@@ -44,6 +50,7 @@ export async function importInstanceArchive(rawPath: unknown): Promise<Instance>
   }
 
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'elite-instance-import-'))
+  let staging: string | null = null
   try {
     await extractZip(archivePath, temp)
 
@@ -53,7 +60,13 @@ export async function importInstanceArchive(rawPath: unknown): Promise<Instance>
     const existing = await listInstances()
     const id = `${slugify(rootName)}-${randomSuffix()}`
     const target = instancePath(id)
-    await fs.mkdir(target, { recursive: true })
+    const parent = path.dirname(target)
+    await fs.mkdir(parent, { recursive: true })
+    // Собираем импорт в скрытую папку рядом с целевой (listInstances скрытые
+    // папки игнорирует) и переименовываем в конце: при ошибке в instances/
+    // не остаётся полуимпортированной версии.
+    staging = await fs.mkdtemp(path.join(parent, '.import-'))
+    const work = staging
 
     const sourceIsInstance = await exists(path.join(root, CFG_FILE))
     const sourceMinecraft = path.join(root, MC_DIR)
@@ -61,22 +74,22 @@ export async function importInstanceArchive(rawPath: unknown): Promise<Instance>
     if (sourceIsInstance) {
       // Копируем всё содержимое корня инстанса, включая instance.cfg,
       // logs и .minecraft.
-      await fs.cp(root, target, { recursive: true, force: true })
+      await fs.cp(root, work, { recursive: true, force: true })
     } else if (await exists(sourceMinecraft)) {
-      await fs.cp(sourceMinecraft, path.join(target, MC_DIR), {
+      await fs.cp(sourceMinecraft, path.join(work, MC_DIR), {
         recursive: true,
         force: true,
       })
     } else {
       // Архив с содержимым .minecraft (mods/config/resourcepacks и т.п.).
-      await fs.cp(root, path.join(target, MC_DIR), { recursive: true, force: true })
+      await fs.cp(root, path.join(work, MC_DIR), { recursive: true, force: true })
     }
 
     const order = existing.reduce((max, item) => Math.max(max, item.order), -1) + 1
     const name = await readInstanceName(root, rootName)
     const mcVersion = await readInstanceVersion(root)
 
-    const cfgPath = path.join(target, CFG_FILE)
+    const cfgPath = path.join(work, CFG_FILE)
     if (sourceIsInstance) {
       const sourceCfg = await readCfg(cfgPath)
       const ensure: Record<string, string> = {}
@@ -105,12 +118,16 @@ export async function importInstanceArchive(rawPath: unknown): Promise<Instance>
       )
     }
 
+    await moveDirectoryWithFallback(work, target)
+    staging = null
+
     const imported = await readInstanceById(id)
     if (!imported) {
       throw new AppException('INSTANCES_FAILED', 'Не удалось прочитать импортированную сборку.')
     }
     return imported
   } finally {
+    if (staging) await fs.rm(staging, { recursive: true, force: true }).catch(() => undefined)
     await fs.rm(temp, { recursive: true, force: true }).catch(() => undefined)
   }
 }
@@ -143,56 +160,88 @@ export async function exportInstanceArchive(
     ? result.filePath
     : `${result.filePath}.zip`
 
-  // Считаем файлы заранее, чтобы прогресс-бар рос, а не показывал 100%
-  // с первого события (archiver увеличивает total по мере обхода).
-  const totalFiles = await countFiles(source)
+  // Архив нельзя сохранять внутрь самой папки версии: иначе он попадёт
+  // в собственный список файлов и архивация уйдёт в бесконечный рост.
+  const relativeDest = path.relative(source, destination)
+  if (
+    relativeDest === '' ||
+    (!relativeDest.startsWith(`..${path.sep}`) &&
+      relativeDest !== '..' &&
+      !path.isAbsolute(relativeDest))
+  ) {
+    throw new AppException(
+      'VALIDATION_FAILED',
+      'Нельзя сохранить архив внутрь папки экспортируемой версии. Выберите другое место.',
+    )
+  }
+
+  // Считаем файлы и папки заранее, чтобы прогресс-бар рос равномерно:
+  // archiver учитывает в entries.processed и файлы, и каталоги.
+  const totalFiles = Math.max(1, await countFiles(source))
+  // Пишем во временный файл рядом и переименовываем только после успеха:
+  // при ошибке существующий архив пользователя не будет удалён.
+  const temporary = uniqueTempPath(destination)
 
   // Потоковая архивация через archiver: чтение и сжатие идут асинхронно,
   // поэтому main-процесс и окно лаунчера не зависают на больших сборках.
-  await new Promise<void>((resolve, reject) => {
-    const output = createWriteStream(destination)
-    const archive = archiver('zip', { zlib: { level: 6 } })
-    let lastSent = 0
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const output = createWriteStream(temporary)
+      const archive = archiver('zip', { zlib: { level: 6 } })
+      let lastSent = 0
+      let settled = false
 
-    const fail = (error: Error): void => {
-      archive.abort()
-      output.destroy()
-      void fs.rm(destination, { force: true }).catch(() => undefined)
-      reject(error)
-    }
-
-    output.on('close', () => resolve())
-    output.on('error', fail)
-    archive.on('warning', (error) => {
-      if (error.code === 'ENOENT') return
-      fail(error)
-    })
-    archive.on('error', fail)
-    archive.on('progress', (data) => {
-      const now = Date.now()
-      const processed = Math.min(data.entries.processed, totalFiles)
-      if (processed >= totalFiles || now - lastSent >= 120) {
-        lastSent = now
-        onProgress?.(processed, totalFiles)
+      const fail = (error: Error): void => {
+        if (settled) return
+        settled = true
+        archive.abort()
+        output.destroy()
+        void fs.rm(temporary, { force: true }).catch(() => undefined)
+        reject(error)
       }
-    })
 
-    archive.pipe(output)
-    archive.directory(source, false)
-    void archive.finalize().catch(fail)
-  })
+      output.on('close', () => {
+        if (settled) return
+        settled = true
+        resolve()
+      })
+      output.on('error', fail)
+      archive.on('warning', (error) => {
+        if (error.code === 'ENOENT') return
+        fail(error)
+      })
+      archive.on('error', fail)
+      archive.on('progress', (data) => {
+        const now = Date.now()
+        const processed = Math.min(data.entries.processed, totalFiles)
+        if (processed >= totalFiles || now - lastSent >= 120) {
+          lastSent = now
+          onProgress?.(processed, totalFiles)
+        }
+      })
+
+      archive.pipe(output)
+      archive.directory(source, false)
+      void archive.finalize().catch(fail)
+    })
+    await moveFileWithFallback(temporary, destination)
+  } catch (error) {
+    await fs.rm(temporary, { force: true }).catch(() => undefined)
+    throw error
+  }
 
   onProgress?.(totalFiles, totalFiles, true)
   return destination
 }
 
-/** Асинхронно считает файлы в папке для прогресса архивации. */
+/** Асинхронно считает файлы и папки для прогресса архивации. */
 async function countFiles(directory: string): Promise<number> {
   let count = 0
   const entries = await fs.readdir(directory, { withFileTypes: true }).catch(() => [])
   for (const entry of entries) {
     const full = path.join(directory, entry.name)
     if (entry.isDirectory()) {
+      count += 1
       count += await countFiles(full)
     } else if (entry.isFile()) {
       count += 1
@@ -249,14 +298,9 @@ async function readInstanceVersion(root: string): Promise<string> {
   const versionsDirectory = path.join(root, MC_DIR, 'versions')
   const entries = await fs.readdir(versionsDirectory, { withFileTypes: true }).catch(() => [])
   const versions = entries
-    .filter(
-      (entry) =>
-        entry.isDirectory() &&
-        /^(?:\d+\.\d+(?:\.\d+)?|\d{2}w\d{2}[a-z]|\d+\.\d+(?:\.\d+)?-(?:pre|rc)\d+)$/i.test(
-          entry.name,
-        ),
-    )
-    .map((entry) => entry.name)
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => extractProfileVersion(entry.name))
+    .filter((version): version is string => Boolean(version))
     .sort((a, b) => {
       const left = a.split('.').map((part) => Number(part) || 0)
       const right = b.split('.').map((part) => Number(part) || 0)
@@ -265,9 +309,30 @@ async function readInstanceVersion(root: string): Promise<string> {
         const diff = (right[index] ?? 0) - (left[index] ?? 0)
         if (diff !== 0) return diff
       }
-      return 0
+      return b.localeCompare(a)
     })
   return versions[0] ?? 'unknown'
+}
+
+/**
+ * Версия Minecraft из имени папки профиля: поддерживает ванильные папки
+ * (`1.20.1`), папки с загрузчиком (`1.20.1-forge-47.2.0`, `1.20.1-fabric-0.16.9`,
+ * `forge-1.20.1-47.2.0`) и снапшоты (`24w14a`).
+ */
+function extractProfileVersion(name: string): string | null {
+  const trimmed = name.trim()
+  if (!trimmed || trimmed.startsWith('.')) return null
+  const vanilla = /^(\d+\.\d+(?:\.\d+)?)(?:-(?:pre|rc)\d+)?$/i.exec(trimmed)
+  if (vanilla?.[1]) return vanilla[1]
+  const snapshot = /^(\d{2}w\d{2}[a-z])(?:[-.]|$)/i.exec(trimmed)
+  if (snapshot?.[1]) return snapshot[1]
+  const withLoader = /^(\d+\.\d+(?:\.\d+)?)[-_.](?:forge|fabric|neoforge|quilt)(?:[-_.].*)?$/i.exec(
+    trimmed,
+  )
+  if (withLoader?.[1]) return withLoader[1]
+  const loaderFirst = /^(?:forge|fabric|neoforge|quilt)[-_.](\d+\.\d+(?:\.\d+)?)/i.exec(trimmed)
+  if (loaderFirst?.[1]) return loaderFirst[1]
+  return null
 }
 
 async function readCfg(filePath: string): Promise<Record<string, string>> {
@@ -315,9 +380,14 @@ function slugify(value: string): string {
   const slug = value
     .toLowerCase()
     .replace(/[^a-z0-9._+-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
+    // Ведущая точка сделала бы папку скрытой и невидимой для listInstances.
+    .replace(/^[.\-+_-]+|[.\-+]+$/g, '')
     .slice(0, 24)
-  return slug || 'build'
+    .replace(/[.\-+]+$/g, '')
+  if (!slug) return 'build'
+  // Зарезервированные имена устройств Windows нельзя использовать как папку.
+  if (isWindowsReservedName(slug)) return `build-${slug}`
+  return slug
 }
 
 function safeFileName(value: string): string {

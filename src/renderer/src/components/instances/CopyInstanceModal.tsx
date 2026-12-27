@@ -4,6 +4,7 @@ import type { CopyInstanceOptions } from '@shared/types/instance'
 import { INSTANCE_NAME_MAX_LENGTH } from '@shared/constants'
 import { useI18n, type TranslationKey } from '../../i18n'
 import { describeError } from '../../lib/errors'
+import { LOADER_LABELS } from '../../lib/loaders'
 import { useInstancesStore } from '../../store/instances'
 import { notify } from '../../store/notifications'
 import { useSettingsStore } from '../../store/settings'
@@ -50,11 +51,10 @@ const ALL_CONTENT: Record<ContentKey, boolean> = {
 
 const NAME_LIMIT = INSTANCE_NAME_MAX_LENGTH
 
-/** Название по умолчанию: «<имя> (копия)», обрезанное до лимита карточки. */
-function defaultCopyName(name: string): string {
-  const suffix = ' (копия)'
+/** Название по умолчанию: «<имя><суффикс>», обрезанное до лимита карточки. */
+function defaultCopyName(name: string, suffix: string): string {
   if (name.length + suffix.length <= NAME_LIMIT) return `${name}${suffix}`
-  return `${name.slice(0, NAME_LIMIT - suffix.length).trimEnd()}${suffix}`
+  return `${name.slice(0, Math.max(0, NAME_LIMIT - suffix.length)).trimEnd()}${suffix}`
 }
 
 export function CopyInstanceModal() {
@@ -81,12 +81,12 @@ export function CopyInstanceModal() {
     }
     if (initializedFor.current === instance.id) return
     initializedFor.current = instance.id
-    setName(defaultCopyName(instance.name))
+    setName(defaultCopyName(instance.name, t('copy.defaultNameSuffix')))
     setGroupId('')
     setContent(ALL_CONTENT)
     setError(null)
     setBusy(false)
-  }, [instance])
+  }, [instance, t])
 
   if (!instance) return null
 
@@ -157,9 +157,7 @@ export function CopyInstanceModal() {
               {instance.name}
             </p>
             <p className="mt-0.5 text-[10px] text-subtle">
-              {instance.loader === 'vanilla'
-                ? `${t('loader.vanilla')} · Minecraft ${instance.mcVersion}`
-                : `${instance.loader} · Minecraft ${instance.mcVersion}`}
+              {t(LOADER_LABELS[instance.loader])} · Minecraft {instance.mcVersion}
             </p>
           </div>
         </div>

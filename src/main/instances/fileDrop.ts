@@ -32,7 +32,8 @@ const FOLDERS: Record<ContentKind, string> = {
 }
 
 const MAX_DROP_ITEMS = 500
-const MAX_IMPORT_ITEMS = 200
+/** Импорт принимает столько же файлов, сколько показывает проверка перетаскивания. */
+const MAX_IMPORT_ITEMS = MAX_DROP_ITEMS
 
 interface ExistingContent {
   mods: Map<string, string>
@@ -86,8 +87,16 @@ export async function inspectDroppedPaths(
         results.push(
           await inspectFile(resolved, instance, existing, irisInstalled, allowFabricOnForge),
         )
-      } catch {
-        // Один повреждённый архив не должен ломать весь пакет.
+      } catch (error) {
+        // Один повреждённый архив не должен ломать весь пакет, но и молча
+        // пропадать из списка он не должен: показываем явную ошибку.
+        results.push({
+          kind: extension === '.jar' ? 'mod' : 'unknown',
+          fileName: path.basename(resolved),
+          path: resolved,
+          inspectionError:
+            error instanceof Error && error.message ? error.message : 'Не удалось проверить файл.',
+        })
       }
       return
     }

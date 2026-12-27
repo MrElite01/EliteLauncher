@@ -94,6 +94,8 @@ export interface ModInstallOptions {
   force?: boolean
   /** Установить конкретную версию, выбранную пользователем в библиотеке. */
   versionId?: string
+  /** Название мода для карточки фоновой загрузки. */
+  title?: string
 }
 
 /** Мод, сохранённый в избранном или на главном экране. */
@@ -168,6 +170,8 @@ export interface ResourceVersion {
   publishedAt?: string
   fileName: string
   fileSize?: number
+  /** SHA1 из метаданных источника, если он его отдал. */
+  sha1?: string
   /** Прямая ссылка, если источник её сразу отдаёт. */
   downloadUrl?: string
 }

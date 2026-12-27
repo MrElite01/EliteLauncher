@@ -12,7 +12,8 @@ import {
   type ShaderLoaderKind,
   type ShaderLoaderOption,
 } from '@shared/types/modrinth'
-import { useI18n, type TranslationKey } from '../../i18n'
+import { useI18n, type Translate, type TranslationKey } from '../../i18n'
+import { resourceVersionCompatibility, type CompatibilitySubject } from '../../lib/compatibility'
 import { downloadByteText } from '../../lib/downloadProgress'
 import { describeError } from '../../lib/errors'
 import { formatDownloads } from '../../lib/format'
@@ -21,7 +22,7 @@ import { LOADER_LABELS } from '../../lib/loaders'
 import { cn } from '../../lib/utils'
 import { useInstancesStore } from '../../store/instances'
 import { notify } from '../../store/notifications'
-import { useResourceDownloadsStore } from '../../store/resourceDownloads'
+import { resourceDownloadKey, useResourceDownloadsStore } from '../../store/resourceDownloads'
 import { Button } from '../ui/Button'
 import { Modal } from '../ui/Modal'
 import { ProgressBar } from '../ui/ProgressBar'
@@ -112,10 +113,11 @@ export function ResourceLibraryModal({
     [downloadItems, instanceId],
   )
   const progress = instanceDownloads[instanceDownloads.length - 1] ?? null
+  const busy = installing || instanceDownloads.length > 0
 
   const loader = instance?.loader ?? 'vanilla'
   const mcVersion = instance?.mcVersion ?? ''
-  const vanilla = loader === 'vanilla'
+
   const canSearch = Boolean(instance)
   // Ресурсы ищем строго под версию Minecraft и загрузчик этой версии:
   // для ресурспаков и шейдеров загрузчик не важен.
@@ -124,6 +126,7 @@ export function ResourceLibraryModal({
     () => ((kind === 'mod' || kind === 'modpack') && loader !== 'vanilla' ? [loader] : []),
     [kind, loader],
   )
+  const subject = useMemo<CompatibilitySubject>(() => ({ loader, mcVersion }), [loader, mcVersion])
 
   useEffect(() => {
     if (!open) return
@@ -147,23 +150,26 @@ export function ResourceLibraryModal({
   // OptiFine, Oculus или Iris: предлагаем только то, что есть для версии и загрузчика.
   useEffect(() => {
     setShaderLoaderOptions(null)
-    if (!open || !instance || kind !== 'shader' || obviousShaderLoaderInstalled) return
+    if (!open || !instanceId || !canSearch || kind !== 'shader' || obviousShaderLoaderInstalled) {
+      return
+    }
     let cancelled = false
     ipc.resources
-      .shaderLoaderOptions(instance.id)
+      .shaderLoaderOptions(instanceId)
       .then((options) => {
         if (!cancelled) setShaderLoaderOptions(options)
       })
       .catch(() => {
-        if (!cancelled) setShaderLoaderOptions([])
+        // Не смогли проверить наличие шейдерного мода: не показываем ложное «не найден».
+        if (!cancelled) setShaderLoaderOptions(null)
       })
     return () => {
       cancelled = true
     }
-  }, [open, instance, kind, obviousShaderLoaderInstalled])
+  }, [open, instanceId, canSearch, kind, obviousShaderLoaderInstalled])
 
   useEffect(() => {
-    if (!open || !canSearch || !instance) return
+    if (!open || !canSearch) return
     const currentRequest = ++requestId.current
     const timer = window.setTimeout(
       () => {
@@ -197,20 +203,7 @@ export function ResourceLibraryModal({
     )
 
     return () => window.clearTimeout(timer)
-  }, [
-    open,
-    canSearch,
-    instance,
-    source,
-    kind,
-    query,
-    mcVersion,
-    loader,
-    vanilla,
-    searchMcVersions,
-    searchLoaders,
-    t,
-  ])
+  }, [open, canSearch, source, kind, query, mcVersion, loader, searchMcVersions, searchLoaders, t])
 
   useEffect(() => {
     if (!open || canSearch) return
@@ -224,8 +217,16 @@ export function ResourceLibraryModal({
   const pickedCount = pickedEntries.length
   const hasMore = Boolean(result && result.hits.length < result.totalHits)
 
+  const entryReady = (entry: PickedEntry): boolean => {
+    if (!entry.versionId) return false
+    const version = entry.versions.find((item) => item.id === entry.versionId)
+    return Boolean(
+      version && resourceVersionCompatibility(version, subject, entry.hit.kind, t).compatible,
+    )
+  }
+
   const loadMore = async (): Promise<void> => {
-    if (!result || loading || loadingMore || !hasMore) return
+    if (!result || loading || loadingMore || !hasMore || busy) return
     const currentRequest = requestId.current
     const offset = result.hits.length
     setLoadingMore(true)
@@ -270,23 +271,35 @@ export function ResourceLibraryModal({
           (hit.kind === 'mod' || hit.kind === 'modpack') && loader !== 'vanilla'
             ? loader
             : undefined
-        const versions = await ipc.resources.versions({
+        const allVersions = await ipc.resources.versions({
           source: hit.source,
           projectId: hit.projectId,
           ...(mcVersion ? { mcVersion } : {}),
           ...(versionLoader ? { loader: versionLoader } : {}),
         })
+        const compatibleVersions = allVersions.filter(
+          (version) => resourceVersionCompatibility(version, subject, hit.kind, t).compatible,
+        )
         setPicked((prev) => {
           const entry = prev[key]
           if (!entry) return prev
+          const keep =
+            entry.versionId && compatibleVersions.some((version) => version.id === entry.versionId)
           return {
             ...prev,
             [key]: {
               ...entry,
-              versions,
-              versionId: entry.versionId || chooseVersion(versions),
+              versions: compatibleVersions,
+              versionId: keep ? entry.versionId : chooseVersion(allVersions, subject, hit.kind, t),
               loading: false,
-              error: versions.length === 0 ? t('resources.noVersions') : undefined,
+              error:
+                compatibleVersions.length === 0
+                  ? t(
+                      allVersions.length === 0
+                        ? 'resources.noVersions'
+                        : 'resources.noCompatibleVersion',
+                    )
+                  : undefined,
             },
           }
         })
@@ -301,10 +314,11 @@ export function ResourceLibraryModal({
         })
       }
     },
-    [t, mcVersion, loader],
+    [t, mcVersion, loader, subject],
   )
 
   const toggle = (hit: ResourceSearchHit): void => {
+    if (busy) return
     const key = resourceKey(hit)
     if (picked[key]) {
       setPicked((prev) => {
@@ -320,6 +334,7 @@ export function ResourceLibraryModal({
   }
 
   const setEntryVersion = (key: string, versionId: string): void => {
+    if (busy) return
     setPicked((prev) => {
       const entry = prev[key]
       if (!entry) return prev
@@ -328,6 +343,7 @@ export function ResourceLibraryModal({
   }
 
   const removeEntry = (key: string): void => {
+    if (busy) return
     setPicked((prev) => {
       const next = { ...prev }
       delete next[key]
@@ -337,9 +353,10 @@ export function ResourceLibraryModal({
   }
 
   const installSelected = async (): Promise<void> => {
-    if (!instance) return
+    if (!instance || busy) return
+    const instanceIdForDismiss = instance.id
     const selections: ResourceInstallSelection[] = pickedEntries
-      .filter((entry) => entry.versionId)
+      .filter(entryReady)
       .map((entry) => ({
         source: entry.hit.source,
         kind: entry.hit.kind,
@@ -353,8 +370,12 @@ export function ResourceLibraryModal({
     setInstalling(true)
     setError(null)
     try {
-      const outcome = await ipc.resources.install(instance.id, selections)
-      await onInstalled()
+      const outcome = await ipc.resources.install(instanceIdForDismiss, selections)
+      try {
+        await onInstalled()
+      } catch {
+        // Ошибка обновления списка не должна превращать установку в ошибку.
+      }
       if (outcome.installed.length === 0) {
         notify.info(
           t('resources.installSkipped'),
@@ -374,7 +395,10 @@ export function ResourceLibraryModal({
     } catch (cause) {
       notify.error(t('common.error'), describeError(cause, t))
     } finally {
-      useResourceDownloadsStore.getState().dismissInstance(instance.id)
+      const downloads = useResourceDownloadsStore.getState()
+      for (const selection of selections) {
+        downloads.dismiss(resourceDownloadKey(instanceIdForDismiss, selection.projectId))
+      }
       setInstalling(false)
     }
   }
@@ -382,9 +406,8 @@ export function ResourceLibraryModal({
   if (!open) return null
 
   const active = activeKey ? (picked[activeKey] ?? null) : null
-  const busy = installing || instanceDownloads.length > 0
   const anyLoading = pickedEntries.some((entry) => entry.loading)
-  const readyCount = pickedEntries.filter((entry) => entry.versionId).length
+  const readyCount = pickedEntries.filter(entryReady).length
   const installDisabled = busy || anyLoading || readyCount === 0
   const progressBytes = progress ? downloadByteText(progress, language) : null
 
@@ -427,7 +450,7 @@ export function ResourceLibraryModal({
           : t('resources.shaderIrisMissing')
 
   const installShaderLoader = async (loader: ShaderLoaderKind): Promise<void> => {
-    if (!instance) return
+    if (!instance || busy || shaderLoaderPending) return
     setShaderLoaderPending(loader)
     try {
       const result = await ipc.resources.ensureShaderLoader(instance.id, loader)
@@ -436,7 +459,11 @@ export function ResourceLibraryModal({
           t('resources.shaderLoaderInstalled'),
           t('resources.shaderLoaderInstalledDesc'),
         )
-        await onInstalled()
+        try {
+          await onInstalled()
+        } catch {
+          // Ошибка обновления списка не должна считаться ошибкой установки.
+        }
         return
       }
       notify.error(
@@ -492,8 +519,10 @@ export function ResourceLibraryModal({
               options={RESOURCE_SOURCES.map((value) => ({
                 value,
                 label: t(SOURCE_LABEL[value]),
+                disabled: busy,
               }))}
               onChange={(value) => {
+                if (busy) return
                 setSource(value)
                 setActiveKey(null)
               }}
@@ -504,8 +533,10 @@ export function ResourceLibraryModal({
               options={RESOURCE_KINDS.map((value) => ({
                 value,
                 label: t(KIND_LABEL[value]),
+                disabled: busy,
               }))}
               onChange={(value) => {
+                if (busy) return
                 setKind(value)
                 setActiveKey(null)
                 // Версии модов, ресурспаков и шейдеров несовместимы между
@@ -539,7 +570,7 @@ export function ResourceLibraryModal({
             )}
           </div>
 
-          {vanilla && (kind === 'mod' || kind === 'modpack') && (
+          {loader === 'vanilla' && (kind === 'mod' || kind === 'modpack') && (
             <p className="rounded border border-warning/35 bg-warning/[0.07] px-2.5 py-1.5 text-[10px] leading-relaxed text-warning">
               {t('resources.vanillaLoaderWarning')}
             </p>
@@ -626,8 +657,10 @@ export function ResourceLibraryModal({
                 {pickedCount > 0 && (
                   <button
                     type="button"
-                    className="focus-ring rounded px-1 text-[10px] text-muted transition-colors hover:text-fg"
+                    className="focus-ring rounded px-1 text-[10px] text-muted transition-colors hover:text-fg disabled:cursor-not-allowed disabled:opacity-50"
+                    disabled={busy}
                     onClick={() => {
+                      if (busy) return
                       setPicked({})
                       setActiveKey(null)
                     }}
@@ -728,7 +761,7 @@ export function ResourceLibraryModal({
                       size="sm"
                       variant="secondary"
                       className="w-full text-[10px]"
-                      disabled={loadingMore || installing}
+                      disabled={loadingMore || installing || busy}
                       onClick={() => void loadMore()}
                     >
                       {loadingMore ? <Loader2 size={11} className="animate-spin" /> : null}
@@ -839,7 +872,8 @@ export function ResourceLibraryModal({
                   <button
                     type="button"
                     onClick={() => removeEntry(resourceKey(active.hit))}
-                    className="focus-ring w-full rounded border border-border px-2 py-1 text-[10px] text-muted transition-colors hover:border-danger/40 hover:text-danger"
+                    disabled={busy}
+                    className="focus-ring w-full rounded border border-border px-2 py-1 text-[10px] text-muted transition-colors hover:border-danger/40 hover:text-danger disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {t('resources.remove')}
                   </button>
@@ -853,9 +887,18 @@ export function ResourceLibraryModal({
   )
 }
 
-/** Самая новая версия ресурса. */
-function chooseVersion(versions: ResourceVersion[]): string {
-  return [...versions].sort((a, b) => publishedTime(b) - publishedTime(a))[0]?.id ?? ''
+/** Самая новая совместимая версия ресурса. */
+function chooseVersion(
+  versions: ResourceVersion[],
+  subject: CompatibilitySubject,
+  kind: ResourceKind,
+  t: Translate,
+): string {
+  return (
+    [...versions]
+      .filter((version) => resourceVersionCompatibility(version, subject, kind, t).compatible)
+      .sort((a, b) => publishedTime(b) - publishedTime(a))[0]?.id ?? ''
+  )
 }
 
 function publishedTime(version: ResourceVersion): number {

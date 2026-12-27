@@ -4,17 +4,25 @@ import type { JavaDetectionResult } from '@shared/types/minecraft'
 import { setGameRunning } from '../app-state'
 import { getSettings } from '../store/settings'
 import { AppException, registerHandler } from '../utils/ipc'
+import { logger } from '../utils/logger'
 import { detectJava } from '../minecraft/java'
 import {
   installInstanceGame,
   launchGame,
+  runningInstanceId,
   stopGame,
   type GameEventSink,
 } from '../minecraft/launcher'
 
 export function registerGameHandlers(): void {
   registerHandler(IPC.game.setRunning, (_event, ...args) => {
-    setGameRunning(args[0] === true)
+    // Не доверяем флагу из renderer: он определяет, прятать ли окно в трей.
+    // Синхронизируем глобальное состояние с реально запущенным процессом Java.
+    const actual = runningInstanceId() !== null
+    if (args[0] === true && !actual) {
+      logger.warn('Renderer попытался выставить флаг игры без запущенного процесса')
+    }
+    setGameRunning(actual)
   })
 
   registerHandler(

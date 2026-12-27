@@ -136,11 +136,13 @@ export const useLaunchStore = create<LaunchStore>((set, get) => ({
     void ipc.game
       .install(id)
       .then(async () => {
-        const cancelled = cancelledInstallIds.delete(id)
+        // Обновление списка может занять время; отмену проверяем уже после
+        // него, иначе отмена во время refresh всё равно показала бы успех.
         await useInstancesStore
           .getState()
           .refresh()
           .catch(() => undefined)
+        const cancelled = cancelledInstallIds.delete(id)
         set((current) => ({
           installingIds: current.installingIds.filter((item) => item !== id),
           progress: { ...current.progress, [id]: 0 },
@@ -185,8 +187,12 @@ export const useLaunchStore = create<LaunchStore>((set, get) => ({
   },
 
   stop: (id) => {
-    if (get().runningId !== id) return
-    set((state) => ({ stage: { ...state.stage, [id]: 'stopping' } }))
+    const state = get()
+    // runningId мог не восстановиться после перезагрузки окна, но версия
+    // всё ещё запущена — ориентируемся и на флаг running из списка версий.
+    const instance = useInstancesStore.getState().instances.find((item) => item.id === id)
+    if (state.runningId !== id && instance?.running !== true) return
+    set((current) => ({ stage: { ...current.stage, [id]: 'stopping' } }))
     void ipc.game.stop(id).catch((error: unknown) => {
       const language = useSettingsStore.getState().settings.language
       notify.error(
@@ -218,11 +224,25 @@ export const useLaunchStore = create<LaunchStore>((set, get) => ({
         return
       }
 
-      set((state) => ({
-        runningId: progress.instanceId,
-        progress: { ...state.progress, [progress.instanceId]: progress.percent },
-        stage: { ...state.stage, [progress.instanceId]: progress.stage },
-      }))
+      // События прогресса запущенной игры не должны перехватывать runningId
+      // у другой игры и не должны «воскрешать» уже завершённый запуск
+      // запоздавшими пакетами.
+      set((state) => {
+        const current = state.runningId
+        if (current !== null && current !== progress.instanceId) return state
+        if (
+          current === null &&
+          progress.stage !== 'starting-game' &&
+          progress.stage !== 'running'
+        ) {
+          return state
+        }
+        return {
+          runningId: progress.instanceId,
+          progress: { ...state.progress, [progress.instanceId]: progress.percent },
+          stage: { ...state.stage, [progress.instanceId]: progress.stage },
+        }
+      })
 
       if (progress.stage === 'running') {
         useInstancesStore.getState().setRunning(progress.instanceId, true)
@@ -253,7 +273,9 @@ export const useLaunchStore = create<LaunchStore>((set, get) => ({
       useInstancesStore.getState().setRunning(info.instanceId, false)
 
       set((state) => ({
-        runningId: null,
+        // Завершение старой игры не должно сбрасывать runningId другой,
+        // уже запускаемой версии.
+        runningId: state.runningId === info.instanceId ? null : state.runningId,
         progress: { ...state.progress, [info.instanceId]: 0 },
         stage: { ...state.stage, [info.instanceId]: 'checking-java' },
         crash: info.crash ? { ...state.crash, [info.instanceId]: info.crash } : state.crash,

@@ -24,7 +24,12 @@ export function InstanceIcon({
 }) {
   const square = useSettingsStore((state) => state.settings.squareIcons)
   const normalizedKey = normalizeInstanceIcon(iconKey)
-  const key = isTextureIconKey(normalizedKey) ? normalizedKey : DEFAULT_INSTANCE_ICON
+  // Пользовательский значок (custom:...) не является текстурой из каталога,
+  // но его ключ обязан сохраняться, а не подменяться значением по умолчанию.
+  const key =
+    normalizedKey.startsWith(CUSTOM_ICON_PREFIX) || isTextureIconKey(normalizedKey)
+      ? normalizedKey
+      : DEFAULT_INSTANCE_ICON
   const customUrl = useCustomIconsStore((state) =>
     key.startsWith(CUSTOM_ICON_PREFIX)
       ? state.icons.find((icon) => icon.key === key)?.dataUrl

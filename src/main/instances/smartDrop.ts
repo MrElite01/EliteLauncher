@@ -22,7 +22,7 @@ import { extractZip } from '../minecraft/archive'
 import { extractRar, isRarArchive, readRarEntries, readRarEntryText } from '../minecraft/rar'
 import { downloadFile } from '../minecraft/download'
 import { isDownloadCancelled } from '../minecraft/downloadControl'
-import { fetchCurseForgeFile } from '../resources/curseforge'
+import { fetchCurseForgeFile, fetchCurseForgeProjectKind } from '../resources/curseforge'
 import { BuildCancelledError, isBuildCancelled, type BuildDownloadControl } from './buildControl'
 
 const MC_DIR = '.minecraft'
@@ -218,15 +218,25 @@ export async function importSmartDrop(
             const version = await fetchCurseForgeFile(entry.projectId, entry.fileId)
             await control?.wait()
             const fileName = safePackFileName(version.fileName || '')
-            const lower = fileName.toLowerCase()
-            const folder = lower.endsWith('.jar')
-              ? 'mods'
-              : lower.endsWith('.zip')
-                ? 'resourcepacks'
-                : ''
+            // Папку выбираем по типу проекта CurseForge, а не по расширению:
+            // .jar бывает у шейдеров/модов, .zip — у ресурспаков и шейдеров.
+            const kind = await fetchCurseForgeProjectKind(entry.projectId)
+            await control?.wait()
+            const folder =
+              kind === 'mod'
+                ? 'mods'
+                : kind === 'resourcepack'
+                  ? 'resourcepacks'
+                  : kind === 'shader'
+                    ? 'shaderpacks'
+                    : ''
             if (!folder || !fileName) continue
             rel = `${folder}/${fileName}`
-            if (version.downloadUrl) urls = [version.downloadUrl]
+            if (version.downloadUrl && isSafeRemoteUrl(version.downloadUrl)) {
+              urls = [version.downloadUrl]
+            } else {
+              urls = []
+            }
             if (version.fileSize) size = version.fileSize
           }
           const cleanRel = safePackPath(rel)
@@ -240,6 +250,7 @@ export async function importSmartDrop(
           const target = path.join(live, ...rel.split('/'))
           const existing = await fs.stat(target).catch(() => null)
           if (existing?.isFile()) continue
+          urls = urls.filter((url) => isSafeRemoteUrl(url))
           if (urls.length === 0) continue
 
           await control?.wait()
@@ -460,7 +471,12 @@ async function mapExtractedPack(
   } catch (error) {
     if (isBuildCancelled(error) || control?.cancelled) throw new BuildCancelledError()
     logger.warn('Не удалось распаковать сборку', archivePath, error)
-    return
+    // Ошибку распаковки нельзя проглатывать: иначе импорт либо падает с
+    // невнятным «не найдено файлов», либо молча теряет файлы архива.
+    throw new AppException(
+      'DOWNLOAD_FAILED',
+      `Не удалось распаковать архив сборки «${path.basename(archivePath)}». Возможно, он повреждён или имеет неподдерживаемый формат.`,
+    )
   } finally {
     unsubscribe?.()
   }
@@ -660,10 +676,21 @@ async function inspectMods(
     if (!item) continue
     await control?.wait()
     onProgress?.(index / Math.max(1, modItems.length), path.basename(item.source))
-    const inspected = await inspectDroppedPaths(id, [item.source], { allowFabricOnForge }).catch(
-      () => [],
-    )
-    mods.push(...inspected)
+    try {
+      const inspected = await inspectDroppedPaths(id, [item.source], { allowFabricOnForge })
+      mods.push(...inspected)
+    } catch (error) {
+      // Ошибку проверки конкретного мода показываем в списке совместимости,
+      // а не теряем молча.
+      logger.warn('Не удалось проверить мод из сборки', item.source, error)
+      mods.push({
+        kind: 'mod',
+        fileName: path.basename(item.source),
+        path: item.source,
+        inspectionError:
+          error instanceof Error && error.message ? error.message : 'Не удалось проверить мод.',
+      })
+    }
   }
   await control?.wait()
   onProgress?.(1)
@@ -838,9 +865,7 @@ async function readPackManifest(archivePath: string): Promise<PackManifestInfo |
       const rel = safePackPath(raw.path)
       if (!rel) continue
       const urls = Array.isArray(raw.downloads)
-        ? raw.downloads.filter(
-            (url): url is string => typeof url === 'string' && /^https?:\/\//i.test(url),
-          )
+        ? raw.downloads.filter((url): url is string => isSafeRemoteUrl(url))
         : []
       if (urls.length === 0) continue
       const hashes = isRecord(raw.hashes) ? raw.hashes : {}
@@ -948,6 +973,8 @@ async function readRemotePackFiles(
   control?: BuildDownloadControl,
 ): Promise<RemotePackFile[]> {
   const files: RemotePackFile[] = []
+  const seenRel = new Set<string>()
+  const seenCurse = new Set<string>()
   for (const target of paths) {
     await control?.wait()
     if (!isArchivePath(target)) continue
@@ -955,7 +982,20 @@ async function readRemotePackFiles(
     if (skip.has(`${base}#manifest`) || skip.has(base)) continue
     const manifest = await readPackManifest(target).catch(() => null)
     if (!manifest) continue
-    files.push(...manifest.remote)
+    for (const file of manifest.remote) {
+      // Один и тот же файл не должен скачиваться дважды, даже если он
+      // упомянут в нескольких манифестах или строках списка.
+      if (file.rel) {
+        const key = file.rel.toLowerCase()
+        if (seenRel.has(key)) continue
+        seenRel.add(key)
+      } else if (file.projectId && file.fileId) {
+        const key = `${file.projectId}:${file.fileId}`
+        if (seenCurse.has(key)) continue
+        seenCurse.add(key)
+      }
+      files.push(file)
+    }
   }
   return files
 }
@@ -1008,6 +1048,24 @@ function safePackPath(value: unknown): string | null {
   const parts = clean.split('/')
   if (parts.some((part) => part === '..' || part === '.' || part === '')) return null
   return parts.join('/')
+}
+
+/** Ссылка из манифеста сборки: только http(s), без логина/пароля и мусора. */
+function isSafeRemoteUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > 2048) return false
+  const clean = value.trim()
+  if (!clean || /\s/.test(clean)) return false
+  try {
+    const parsed = new URL(clean)
+    return (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      Boolean(parsed.hostname) &&
+      !parsed.username &&
+      !parsed.password
+    )
+  } catch {
+    return false
+  }
 }
 
 function parseJsonObject(text: string | null): Record<string, unknown> | null {

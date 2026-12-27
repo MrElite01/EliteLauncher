@@ -4,23 +4,49 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { markQuitting } from './app-state'
+import { stopAllGamesAndWait } from './minecraft/launcher'
 import { getDefaultInstancesDirectory } from './paths'
 import { getSettings } from './store/settings'
 import { AppException } from './utils/ipc'
 import { logger } from './utils/logger'
 
+/** Сколько секунд скрипт удаления ждёт выхода лаунчера/повторяет попытки. */
+const SCRIPT_WAIT_LAUNCHER_SEC = 30
+const DELETE_RETRIES = 15
+
+let pendingUninstall: Promise<void> | null = null
+
 /**
  * Полное удаление данных лаунчера.
  *
  * Почему через .bat: Windows не даёт удалить папку, пока процесс ещё держит файлы.
- * Скрипт ждёт 2 секунды после выхода, затем удаляет данные и (в собранной версии)
- * папку установки. Если установка в Program Files — запрашиваем UAC.
+ * Перед запуском скрипта дожидаемся остановки игры, затем скрипт ждёт выхода
+ * процесса лаунчера, с повторами удаляет данные и (в собранной версии) папку
+ * установки. Если установка в Program Files — запрашиваем UAC.
  *
  * В dev-режиме удаляем только тестовые папки в AppData и никогда не трогаем
  * папку проекта, даже если пользователь поменял instancesDirectory.
  */
-export async function scheduleUninstall(): Promise<void> {
+export function scheduleUninstall(): Promise<void> {
+  if (!pendingUninstall) {
+    pendingUninstall = runUninstall().catch((error: unknown) => {
+      pendingUninstall = null
+      throw error
+    })
+  }
+  return pendingUninstall
+}
+
+async function runUninstall(): Promise<void> {
   try {
+    // Сначала завершаем игру и установки: иначе Java-процесс продолжит держать
+    // файлы инстанса и удаление не сможет убрать папку.
+    try {
+      await stopAllGamesAndWait(10_000)
+    } catch (error) {
+      logger.warn('Не удалось дождаться завершения игры перед удалением', error)
+    }
+
     const userData = app.getPath('userData')
     const instancesDirectory = getSettings().instancesDirectory
     const defaultInstances = getDefaultInstancesDirectory()
@@ -59,14 +85,7 @@ export async function scheduleUninstall(): Promise<void> {
 
     const tempDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'elite-uninstall-'))
     const scriptPath = path.join(tempDirectory, 'uninstall-elite.bat')
-    const commands = [
-      '@echo off',
-      'setlocal',
-      'timeout /t 2 /nobreak >nul',
-      ...[...targets].map((target) => `rmdir /s /q "${target}" 2>nul`),
-      'del "%~f0" 2>nul',
-      `rmdir "${tempDirectory}" 2>nul`,
-    ]
+    const commands = buildUninstallScript([...targets], tempDirectory)
 
     await fs.writeFile(scriptPath, commands.join('\r\n'), 'utf8')
 
@@ -103,6 +122,47 @@ export async function scheduleUninstall(): Promise<void> {
       error instanceof Error ? error.message : String(error),
     )
   }
+}
+
+/**
+ * `%` в batch-файле раскрывается даже внутри кавычек, поэтому экранируем его
+ * удвоением. Остальные спецсимволы внутри "..." безопасны.
+ */
+function escapeBatchPath(value: string): string {
+  return value.replace(/%/g, '%%')
+}
+
+function buildUninstallScript(targets: string[], tempDirectory: string): string[] {
+  const lines = [
+    '@echo off',
+    'setlocal',
+    // Ждём выхода процесса лаунчера: после него Electron отпускает файлы userData.
+    `powershell.exe -NoProfile -NonInteractive -Command "Wait-Process -Id ${process.pid} -Timeout ${SCRIPT_WAIT_LAUNCHER_SEC} -ErrorAction SilentlyContinue" >nul 2>&1`,
+    'timeout /t 1 /nobreak >nul',
+  ]
+
+  targets.forEach((target, index) => {
+    const quoted = `"${escapeBatchPath(target)}"`
+    lines.push(
+      'set "ELITE_TRIES=0"',
+      `:delete_${index}`,
+      `if not exist ${quoted} goto done_${index}`,
+      `rmdir /s /q ${quoted} >nul 2>&1`,
+      `if not exist ${quoted} goto done_${index}`,
+      'set /a ELITE_TRIES+=1',
+      `if %ELITE_TRIES% GEQ ${DELETE_RETRIES} goto done_${index}`,
+      'timeout /t 1 /nobreak >nul',
+      `goto delete_${index}`,
+      `:done_${index}`,
+    )
+  })
+
+  // Самобат-удаление: (goto) закрывает файл скрипта, после чего его можно удалить
+  // вместе с временной папкой.
+  lines.push(
+    `(goto) 2>nul & del /f /q "%~f0" >nul 2>&1 & rmdir /s /q "${escapeBatchPath(tempDirectory)}" >nul 2>&1`,
+  )
+  return lines
 }
 
 function isSamePath(a: string, b: string): boolean {

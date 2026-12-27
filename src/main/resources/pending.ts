@@ -83,11 +83,34 @@ export function flushPendingDownloads(): void {
     clearTimeout(flushTimer)
     flushTimer = null
   }
+  const target = pendingFilePath()
+  const payload = `${JSON.stringify({ items: [...items.values()] }, null, 2)}\n`
+  const temporary = `${target}.${process.pid}.${Date.now().toString(36)}.${Math.random()
+    .toString(36)
+    .slice(2, 8)}.tmp`
   try {
-    store?.set('items', [...items.values()])
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(temporary, payload, 'utf8')
+    try {
+      fs.renameSync(temporary, target)
+    } catch {
+      // Windows иногда не даёт заменить существующий файл — пробуем через удаление.
+      fs.rmSync(target, { force: true })
+      fs.renameSync(temporary, target)
+    }
   } catch (error) {
     logger.warn('Не удалось сохранить фоновые загрузки', error)
+  } finally {
+    try {
+      fs.rmSync(temporary, { force: true })
+    } catch {
+      // Временный файл уже переименован или недоступен.
+    }
   }
+}
+
+function pendingFilePath(): string {
+  return path.join(app.getPath('userData'), 'downloads.json')
 }
 
 function scheduleFlush(): void {
@@ -158,47 +181,52 @@ function normalizePending(value: unknown): PendingResourceDownload | null {
   const selection = raw.selection as Record<string, unknown> | undefined
   if (!selection || typeof selection !== 'object') return null
 
-  const instanceId = typeof raw.instanceId === 'string' ? raw.instanceId.trim() : ''
-  const projectId = typeof raw.projectId === 'string' ? raw.projectId.trim() : ''
-  const versionId = typeof selection.versionId === 'string' ? selection.versionId.trim() : ''
+  const instanceId = typeof raw.instanceId === 'string' ? raw.instanceId.trim().slice(0, 200) : ''
+  const projectId = typeof raw.projectId === 'string' ? raw.projectId.trim().slice(0, 200) : ''
+  const versionId =
+    typeof selection.versionId === 'string' ? selection.versionId.trim().slice(0, 200) : ''
   const kind = selection.kind
   const source = selection.source
-  if (!instanceId || !projectId || !versionId) return null
+  if (!instanceId || !projectId) return null
   if (kind !== 'mod' && kind !== 'shader' && kind !== 'resourcepack' && kind !== 'modpack') {
     return null
   }
   if (source !== 'modrinth' && source !== 'curseforge') return null
+  // У модов Modrinth версия может не быть выбрана заранее (последняя совместимая).
+  if (!versionId && !(source === 'modrinth' && kind === 'mod')) return null
+
+  const finiteNumber = (value: unknown, fallback: number): number =>
+    typeof value === 'number' && Number.isFinite(value) ? value : fallback
+  const updatedAt = finiteNumber(raw.updatedAt, Date.now())
 
   return {
     instanceId,
     projectId,
-    title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : projectId,
+    title:
+      typeof raw.title === 'string' && raw.title.trim()
+        ? raw.title.trim().slice(0, 200)
+        : projectId.slice(0, 200),
     stage: raw.stage === 'resolving' ? 'resolving' : 'downloading',
-    percent: typeof raw.percent === 'number' && Number.isFinite(raw.percent) ? raw.percent : 0,
-    ...(typeof raw.detail === 'string' && raw.detail ? { detail: raw.detail } : {}),
-    installedFiles:
-      typeof raw.installedFiles === 'number' && Number.isFinite(raw.installedFiles)
-        ? raw.installedFiles
-        : 0,
-    totalFiles:
-      typeof raw.totalFiles === 'number' && Number.isFinite(raw.totalFiles) ? raw.totalFiles : 1,
-    ...(typeof raw.downloadedBytes === 'number' && Number.isFinite(raw.downloadedBytes)
+    percent: Math.min(100, Math.max(0, finiteNumber(raw.percent, 0))),
+    ...(typeof raw.detail === 'string' && raw.detail ? { detail: raw.detail.slice(0, 300) } : {}),
+    installedFiles: Math.max(0, Math.trunc(finiteNumber(raw.installedFiles, 0))),
+    totalFiles: Math.max(0, Math.trunc(finiteNumber(raw.totalFiles, 1))),
+    ...(typeof raw.downloadedBytes === 'number' &&
+    Number.isFinite(raw.downloadedBytes) &&
+    raw.downloadedBytes >= 0
       ? { downloadedBytes: raw.downloadedBytes }
       : {}),
-    ...(typeof raw.totalBytes === 'number' && Number.isFinite(raw.totalBytes)
+    ...(typeof raw.totalBytes === 'number' && Number.isFinite(raw.totalBytes) && raw.totalBytes >= 0
       ? { totalBytes: raw.totalBytes }
       : {}),
-    updatedAt:
-      typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)
-        ? raw.updatedAt
-        : Date.now(),
+    updatedAt,
     selection: {
       source,
       kind,
       projectId,
       title:
         typeof selection.title === 'string' && selection.title.trim()
-          ? selection.title.trim()
+          ? selection.title.trim().slice(0, 200)
           : projectId,
       versionId,
       ...(typeof selection.iconUrl === 'string' && /^https?:\/\//i.test(selection.iconUrl.trim())

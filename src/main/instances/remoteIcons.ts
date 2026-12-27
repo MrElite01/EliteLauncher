@@ -9,7 +9,7 @@ const CACHE_VERSION = 1
 const LOOKUP_TIMEOUT_MS = 5000
 const MAX_HASHES_PER_REQUEST = 100
 const HASH_CONCURRENCY = 4
-const USER_AGENT = 'EliteLauncher/0.3.5'
+const USER_AGENT = 'EliteLauncher/0.4.0-beta'
 
 export interface RemoteIconFile {
   path: string

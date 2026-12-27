@@ -2,9 +2,15 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { readZipEntries } from '../instances/modMetadata'
+import { LaunchCancelledError, cancellationSignal } from './cancel'
 
 const MAX_ENTRY_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 const MAX_TOTAL_UNCOMPRESSED_BYTES = 16 * 1024 * 1024 * 1024
+const MAX_COMPRESSED_ENTRY_BYTES = 512 * 1024 * 1024
+
+function assertNotAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted || cancellationSignal()?.aborted) throw new LaunchCancelledError()
+}
 
 /**
  * Минимальный ZIP-распаковщик для JDK и нативных библиотек.
@@ -35,12 +41,14 @@ export async function extractZip(
 
   const handle = await fs.open(archivePath, 'r')
   try {
+    const archiveStat = await handle.stat().catch(() => null)
+    const archiveSize = archiveStat?.isFile() ? archiveStat.size : Number.MAX_SAFE_INTEGER
     let index = 0
     let totalUncompressed = 0
     for (const entry of entries) {
-      if (options.signal?.aborted) throw new Error('Распаковка отменена.')
+      assertNotAborted(options.signal)
       await options.wait?.()
-      if (options.signal?.aborted) throw new Error('Распаковка отменена.')
+      assertNotAborted(options.signal)
       index += 1
       const name = entry.name.replaceAll('\\', '/')
       if (!name || name.endsWith('/')) continue
@@ -52,30 +60,52 @@ export async function extractZip(
       if (totalUncompressed + entry.uncompressedSize > MAX_TOTAL_UNCOMPRESSED_BYTES) {
         throw new Error('Архив слишком большой для распаковки.')
       }
+      if (
+        !Number.isFinite(entry.localHeaderOffset) ||
+        entry.localHeaderOffset < 0 ||
+        !Number.isFinite(entry.compressedSize) ||
+        entry.compressedSize < 0 ||
+        entry.compressedSize > MAX_COMPRESSED_ENTRY_BYTES ||
+        entry.compressedSize > archiveSize
+      ) {
+        throw new Error(`Повреждённый или слишком большой файл в архиве: ${name}`)
+      }
 
       const target = path.resolve(root, name)
       if (target !== root && !target.startsWith(`${root}${path.sep}`)) continue
 
       const local = Buffer.alloc(30)
-      await handle.read(local, 0, 30, entry.localHeaderOffset)
-      if (local.readUInt32LE(0) !== 0x04034b50) continue
+      const localRead = await handle.read(local, 0, 30, entry.localHeaderOffset)
+      if (localRead.bytesRead !== 30 || local.readUInt32LE(0) !== 0x04034b50) continue
 
       const nameLength = local.readUInt16LE(26)
       const extraLength = local.readUInt16LE(28)
       const dataStart = entry.localHeaderOffset + 30 + nameLength + extraLength
+      if (dataStart < 0 || dataStart + entry.compressedSize > archiveSize) {
+        throw new Error(`Повреждённый архив: ${name}`)
+      }
 
       const compressed = Buffer.alloc(entry.compressedSize)
       if (entry.compressedSize > 0) {
-        await handle.read(compressed, 0, entry.compressedSize, dataStart)
+        const compressedRead = await handle.read(compressed, 0, entry.compressedSize, dataStart)
+        if (compressedRead.bytesRead !== entry.compressedSize) {
+          throw new Error(`Не удалось полностью прочитать файл архива: ${name}`)
+        }
       }
 
       let data: Buffer
       if (entry.compressionMethod === 0) {
         data = compressed
       } else if (entry.compressionMethod === 8) {
-        data = zlib.inflateRawSync(compressed, {
-          maxOutputLength: MAX_ENTRY_UNCOMPRESSED_BYTES,
-        })
+        try {
+          data = zlib.inflateRawSync(compressed, {
+            maxOutputLength: MAX_ENTRY_UNCOMPRESSED_BYTES,
+          })
+        } catch (error) {
+          throw new Error(
+            `Не удалось распаковать файл архива ${name}: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
       } else {
         continue
       }

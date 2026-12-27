@@ -10,8 +10,60 @@ export const APP_PROTOCOL = 'elitelauncher'
 export const THEME_MODES = ['elite', 'prism-dark', 'coffee', 'amethyst', 'minecraft'] as const
 export type ThemeMode = (typeof THEME_MODES)[number]
 
-export const LANGUAGES = ['ru', 'en'] as const
+export const LANGUAGES = ['ru', 'en', 'de', 'fr', 'es', 'it', 'pt', 'pl', 'tr', 'zh'] as const
 export type Language = (typeof LANGUAGES)[number]
+
+/** Названия языков на самих языках — для селектора в настройках. */
+export const LANGUAGE_NATIVE_NAMES: Record<Language, string> = {
+  ru: 'Русский',
+  en: 'English',
+  de: 'Deutsch',
+  fr: 'Français',
+  es: 'Español',
+  it: 'Italiano',
+  pt: 'Português (Brasil)',
+  pl: 'Polski',
+  tr: 'Türkçe',
+  zh: '简体中文',
+}
+
+/** BCP 47 локали для Intl: даты, числа и склонения. */
+export const LANGUAGE_LOCALES: Record<Language, string> = {
+  ru: 'ru-RU',
+  en: 'en-US',
+  de: 'de-DE',
+  fr: 'fr-FR',
+  es: 'es-ES',
+  it: 'it-IT',
+  pt: 'pt-BR',
+  pl: 'pl-PL',
+  tr: 'tr-TR',
+  zh: 'zh-CN',
+}
+
+/** Коды языков Minecraft (options.txt и --lang) для каждого языка лаунчера. */
+export const MINECRAFT_LANGUAGE_CODES: Record<Language, string> = {
+  ru: 'ru_ru',
+  en: 'en_us',
+  de: 'de_de',
+  fr: 'fr_fr',
+  es: 'es_es',
+  it: 'it_it',
+  pt: 'pt_br',
+  pl: 'pl_pl',
+  tr: 'tr_tr',
+  zh: 'zh_cn',
+}
+
+/**
+ * Приводит код или локаль языка (ru, de-DE, pt_BR, zh-CN) к поддерживаемому
+ * языку лаунчера. Неизвестные значения возвращают null.
+ */
+export function normalizeLanguage(value: unknown): Language | null {
+  if (typeof value !== 'string') return null
+  const base = value.trim().toLowerCase().replace(/_/g, '-').split('-')[0] ?? ''
+  return (LANGUAGES as readonly string[]).includes(base) ? (base as Language) : null
+}
 
 export const DEFAULT_WINDOW = {
   width: 775,

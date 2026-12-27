@@ -158,6 +158,8 @@ export interface ImportWorldsResult {
   /** Названия добавленных миров. */
   imported: string[]
   worlds: InstanceWorld[]
+  /** Ошибки отдельных путей, если часть карт добавить не удалось. */
+  failed?: Array<{ path: string; reason: string }>
 }
 
 /** Разделение перетащенных путей на миры и остальные файлы. */
@@ -294,6 +296,8 @@ export interface DroppedFileInfo {
   duplicate?: DuplicateInfo
   /** Fabric-мод запускается на Forge/NeoForge через Sinytra Connector. */
   bridgeLoader?: boolean
+  /** Ошибка проверки файла (например, повреждённый или недоступный архив). */
+  inspectionError?: string
 }
 
 export interface InspectedDropFile extends DroppedFileInfo {
@@ -339,6 +343,8 @@ export interface InstanceBuild {
   files: BuildFileEntry[]
   /** Иконка проекта из библиотеки ресурсов. */
   iconUrl?: string
+  /** Файлы, которые уже были в версии или пропущены при импорте сборки. */
+  skipped?: string[]
 }
 
 /** Результат проверки перетаскивания папки/набора файлов. */

@@ -43,7 +43,7 @@ interface ManifestCache {
 
 let manifestCache: ManifestCache | null = null
 let diskCache: ManifestCache | null = null
-let diskCacheLoaded = false
+let diskCachePromise: Promise<ManifestCache | null> | null = null
 let manifestRequest: Promise<VersionManifest> | null = null
 let backgroundRefresh: Promise<void> | null = null
 
@@ -67,21 +67,30 @@ function isVersionManifest(value: unknown): value is VersionManifest {
 }
 
 async function loadDiskCache(): Promise<ManifestCache | null> {
-  if (diskCacheLoaded) return diskCache
-  diskCacheLoaded = true
-
-  try {
-    const target = manifestCachePath()
-    if (!target) return null
-    const raw: unknown = JSON.parse(await fs.readFile(target, 'utf8'))
-    const entry = raw as { at?: unknown; data?: unknown }
-    if (typeof entry.at === 'number' && isVersionManifest(entry.data)) {
-      diskCache = { data: entry.data, at: entry.at }
-    }
-  } catch {
-    // Кэша ещё нет или он повреждён — загрузим из сети.
+  if (diskCache) return diskCache
+  // Общий промис: параллельные вызовы ждут чтения, а не видят «флаг поднят,
+  // кэш ещё пуст» и не уходят зря в сеть.
+  if (!diskCachePromise) {
+    const pending = (async (): Promise<ManifestCache | null> => {
+      try {
+        const target = manifestCachePath()
+        if (!target) return null
+        const raw: unknown = JSON.parse(await fs.readFile(target, 'utf8'))
+        const entry = raw as { at?: unknown; data?: unknown }
+        if (typeof entry.at === 'number' && isVersionManifest(entry.data)) {
+          diskCache = { data: entry.data, at: entry.at }
+        }
+      } catch {
+        // Кэша ещё нет или он повреждён — загрузим из сети.
+      }
+      return diskCache
+    })()
+    diskCachePromise = pending
+    void pending.finally(() => {
+      if (diskCachePromise === pending) diskCachePromise = null
+    })
   }
-  return diskCache
+  return diskCachePromise
 }
 
 async function saveDiskCache(entry: ManifestCache): Promise<void> {

@@ -1,25 +1,10 @@
+import playerHeadUrl from '../../assets/textures/heads/player.png?inline'
 import { cn } from '../../lib/utils'
 
-const rows = [
-  'HHHHHHHH',
-  'HHSSSSHH',
-  'HSSSSSSH',
-  'SSSSSSSS',
-  'SWBSSWBS',
-  'SDSSSSDS',
-  'SSMMMMSS',
-  'SSSSSSSS',
-]
-
-const palette: Record<string, string> = {
-  H: '#3a2a1e',
-  S: '#c78b58',
-  D: '#a96f43',
-  W: '#f4f1e8',
-  B: '#4f7fb5',
-  M: '#6b3f2a',
-}
-
+/**
+ * Голова Стива по умолчанию: оригинальная текстура игрока 16×16.
+ * Используется как запасная иконка, когда у аккаунта нет скина.
+ */
 export function PixelAvatar({ size = 36, className }: { size?: number; className?: string }) {
   return (
     <div
@@ -29,15 +14,13 @@ export function PixelAvatar({ size = 36, className }: { size?: number; className
       )}
       style={{ width: size, height: size }}
     >
-      <svg width="100%" height="100%" viewBox="0 0 8 8" shapeRendering="crispEdges" aria-hidden>
-        {rows.flatMap((row, y) =>
-          row
-            .split('')
-            .map((char, x) => (
-              <rect key={`${x}-${y}`} x={x} y={y} width={1} height={1} fill={palette[char]} />
-            )),
-        )}
-      </svg>
+      <img
+        src={playerHeadUrl}
+        alt=""
+        aria-hidden
+        draggable={false}
+        className="h-full w-full select-none [image-rendering:pixelated]"
+      />
     </div>
   )
 }

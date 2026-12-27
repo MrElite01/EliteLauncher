@@ -9,6 +9,7 @@ import { logger } from '../utils/logger'
 import { extractZip } from './archive'
 import { isLaunchCancelled, cancellationSignal } from './cancel'
 import { downloadFile } from './download'
+import { replaceFileAtomic } from './atomicFile'
 import { resolveJavaMajor } from './versions'
 
 const JAVA_TIMEOUT_MS = 12_000
@@ -16,7 +17,8 @@ const JAVA_FALLBACK_CONCURRENCY = 4
 const detectionCache = new Map<string, JavaDetectionResult>()
 const runtimeCache = new Map<string, RuntimeCacheEntry>()
 const persistedRuntimes = new Map<string, PersistedRuntimeEntry>()
-let persistedLoaded = false
+let persistedLoadPromise: Promise<void> | null = null
+const temurinInstalls = new Map<string, Promise<JavaRuntimeInfo>>()
 let persistDirty = false
 let persistChain: Promise<void> = Promise.resolve()
 
@@ -74,37 +76,41 @@ function displayRuntimePath(entry: RuntimeEntry): string {
 }
 
 async function loadPersistedRuntimes(): Promise<void> {
-  if (persistedLoaded) return
-  persistedLoaded = true
-  try {
-    const raw = JSON.parse(await fs.readFile(persistedRuntimesPath(), 'utf8')) as {
-      version?: unknown
-      runtimes?: unknown
-    }
-    if (raw?.version !== 1 || !raw.runtimes || typeof raw.runtimes !== 'object') return
-    for (const [key, value] of Object.entries(raw.runtimes as Record<string, unknown>)) {
-      if (!value || typeof value !== 'object') continue
-      const entry = value as Record<string, unknown>
-      if (
-        typeof entry.path !== 'string' ||
-        typeof entry.version !== 'string' ||
-        !Number.isInteger(entry.major) ||
-        typeof entry.size !== 'number' ||
-        typeof entry.mtimeMs !== 'number'
-      ) {
-        continue
+  // Общий промис загрузки: второй параллельный вызов дождётся окончания
+  // чтения, а не решит, что кэш уже готов и пуст.
+  if (persistedLoadPromise) return persistedLoadPromise
+  persistedLoadPromise = (async () => {
+    try {
+      const raw = JSON.parse(await fs.readFile(persistedRuntimesPath(), 'utf8')) as {
+        version?: unknown
+        runtimes?: unknown
       }
-      persistedRuntimes.set(key, {
-        path: entry.path,
-        version: entry.version,
-        major: entry.major as number,
-        size: entry.size,
-        mtimeMs: entry.mtimeMs,
-      })
+      if (raw?.version !== 1 || !raw.runtimes || typeof raw.runtimes !== 'object') return
+      for (const [key, value] of Object.entries(raw.runtimes as Record<string, unknown>)) {
+        if (!value || typeof value !== 'object') continue
+        const entry = value as Record<string, unknown>
+        if (
+          typeof entry.path !== 'string' ||
+          typeof entry.version !== 'string' ||
+          !Number.isInteger(entry.major) ||
+          typeof entry.size !== 'number' ||
+          typeof entry.mtimeMs !== 'number'
+        ) {
+          continue
+        }
+        persistedRuntimes.set(key, {
+          path: entry.path,
+          version: entry.version,
+          major: entry.major as number,
+          size: entry.size,
+          mtimeMs: entry.mtimeMs,
+        })
+      }
+    } catch {
+      // Кэш необязателен: при ошибке просто определим Java заново.
     }
-  } catch {
-    // Кэш необязателен: при ошибке просто определим Java заново.
-  }
+  })()
+  return persistedLoadPromise
 }
 
 function schedulePersistRuntimes(): void {
@@ -119,12 +125,15 @@ function schedulePersistRuntimes(): void {
     try {
       const target = persistedRuntimesPath()
       await fs.mkdir(path.dirname(target), { recursive: true })
-      const temporary = `${target}.tmp`
-      await fs.writeFile(temporary, payload, 'utf8')
-      await fs.rename(temporary, target).catch(async () => {
-        await fs.writeFile(target, payload, 'utf8')
+      const temporary = `${target}.${process.pid}.${Date.now().toString(36)}.${Math.random()
+        .toString(36)
+        .slice(2, 8)}.tmp`
+      try {
+        await fs.writeFile(temporary, payload, 'utf8')
+        await replaceFileAtomic(temporary, target)
+      } finally {
         await fs.rm(temporary, { force: true }).catch(() => undefined)
-      })
+      }
     } catch {
       // Ошибка записи кэша не должна мешать запуску игры.
     }
@@ -320,6 +329,15 @@ export type JavaProgress = (percent: number, detail: string, downloading?: boole
 /** Рекомендуемая Java для версии Minecraft. */
 export function expectedJavaMajor(mcVersion: string): number {
   if (/^[ab]\d/i.test(mcVersion)) return 8
+  const snapshot = /^(\d{2})w(\d{2})[a-z]/i.exec(mcVersion)
+  if (snapshot?.[1]) {
+    const year = Number(snapshot[1])
+    // Снимки 1.20.5+ (24w+) требуют Java 21, 1.18–1.20.4 (21w–23w) — Java 17,
+    // более старые — Java 8. Раньше все снимки ошибочно считались Java 21.
+    if (year >= 24) return 21
+    if (year >= 21) return 17
+    return 8
+  }
   const match = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(mcVersion)
   if (!match) return 21
   const major = Number(match[1])
@@ -327,7 +345,6 @@ export function expectedJavaMajor(mcVersion: string): number {
   const patch = Number(match[3] ?? 0)
   if (major > 1) return 25
   if (minor > 20 || (minor === 20 && patch >= 5)) return 21
-  if (minor >= 18) return 17
   if (minor >= 17) return 17
   return 8
 }
@@ -471,10 +488,14 @@ export async function ensureJava(
   }
 
   // Если пользователь указал подходящую Java вручную, не сканируем всю систему.
+  // Более новая Java допустима там же, где и в detectJava (1.20.5+).
   const customPath = settingsJavaPath.trim()
   if (customPath) {
     const custom = await detectJavaPath(customPath, customPath)
-    if (custom && custom.major === expectedMajor) {
+    if (
+      custom &&
+      (custom.major === expectedMajor || (allowNewer && custom.major > expectedMajor))
+    ) {
       detectionCache.set(cacheKey, {
         found: custom,
         candidates: [custom],
@@ -492,10 +513,9 @@ export async function ensureJava(
     detection.candidates.find(
       (item) => item.path === path.resolve(settingsJavaPath) && item.major === expectedMajor,
     ) ??
-    detection.candidates.find((item) => item.major === expectedMajor) ??
-    // Более новая Java тоже подходит только для 1.20.5+ (например, 25 вместо 21).
-    // Для Java 17 и старее берём строго совпадающую мажорную версию.
-    (allowNewer ? detection.candidates.find((item) => item.major > expectedMajor) : undefined)
+    detection.candidates.find(
+      (item) => item.major === expectedMajor || (allowNewer && item.major > expectedMajor),
+    )
 
   if (preferred) {
     onProgress(100, `Java ${preferred.major}: ${preferred.path}`, false)
@@ -518,6 +538,22 @@ export async function downloadTemurin(
   major: number,
   onProgress: JavaProgress,
 ): Promise<JavaRuntimeInfo> {
+  // Параллельные запуски/установки одной мажорной Java не должны одновременно
+  // качать и распаковывать в одни и те же папки.
+  const key = String(major)
+  const running = temurinInstalls.get(key)
+  if (running) return running
+  const task = downloadTemurinInternal(major, onProgress).finally(() => {
+    if (temurinInstalls.get(key) === task) temurinInstalls.delete(key)
+  })
+  temurinInstalls.set(key, task)
+  return task
+}
+
+async function downloadTemurinInternal(
+  major: number,
+  onProgress: JavaProgress,
+): Promise<JavaRuntimeInfo> {
   const directory = path.join(getManagedJavaDirectory(), `temurin-${major}`)
   const existing = await findJavaInDirectory(directory)
   if (existing) {
@@ -536,11 +572,12 @@ export async function downloadTemurin(
   await fs.mkdir(cacheDirectory, { recursive: true })
   onProgress(1, `Скачивание Temurin JDK ${major}`)
 
-  const staging = `${directory}.new`
+  const staging = `${directory}.new-${process.pid}-${Date.now().toString(36)}`
   await fs.rm(staging, { recursive: true, force: true }).catch(() => undefined)
 
   try {
     await downloadFile([url], archivePath, {
+      control: undefined,
       onProgress: (received, total) => {
         const fraction = total > 0 ? received / total : 0
         onProgress(Math.min(85, 1 + fraction * 84), `Скачивание Temurin JDK ${major}`)
@@ -554,6 +591,7 @@ export async function downloadTemurin(
     if (archiveType === 'zip') {
       await extractZip(archivePath, staging, {
         exclude: ['META-INF/'],
+        signal: cancellationSignal(),
         onEntry: (name, index, total) => {
           if (total > 0) {
             onProgress(85 + (index / total) * 14, `Распаковка Java: ${path.basename(name)}`)
@@ -562,6 +600,8 @@ export async function downloadTemurin(
       })
     } else {
       await runTar(archivePath, staging)
+      if (cancellationSignal()?.aborted)
+        throw new AppException('JAVA_FAILED', 'Установка Java отменена.')
     }
 
     const stagedJava = await findJavaInDirectory(staging)

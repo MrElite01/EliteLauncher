@@ -1,5 +1,6 @@
 import { app, session, shell } from 'electron'
 import { URL } from 'node:url'
+import { isTrustedRendererUrl } from './utils/ipc'
 import { logger } from './utils/logger'
 
 /**
@@ -40,31 +41,27 @@ export function applySecurityPolicy(): void {
 
   app.on('web-contents-created', (_event, contents) => {
     contents.setWindowOpenHandler(({ url }) => {
+      // Новые окна запрещены полностью: внешние http(s)-ссылки открываем в браузере.
       openExternalSafely(url)
       return { action: 'deny' }
     })
 
-    contents.on('will-navigate', (event, url) => {
-      if (isSameAppOrigin(url, contents.getURL())) return
+    const blockUntrustedNavigation = (
+      event: Electron.Event<{ url: string; isMainFrame: boolean }>,
+    ): void => {
+      if (isTrustedRendererUrl(event.url)) return
       event.preventDefault()
-      openExternalSafely(url)
-    })
+      if (event.isMainFrame) openExternalSafely(event.url)
+    }
+
+    contents.on('will-navigate', blockUntrustedNavigation)
+    contents.on('will-redirect', blockUntrustedNavigation)
 
     contents.on('will-attach-webview', (event) => {
       event.preventDefault()
       logger.warn('Попытка подключить webview заблокирована')
     })
   })
-}
-
-function isSameAppOrigin(target: string, current: string): boolean {
-  try {
-    const targetUrl = new URL(target)
-    const currentUrl = new URL(current)
-    return targetUrl.protocol === currentUrl.protocol && targetUrl.host === currentUrl.host
-  } catch {
-    return false
-  }
 }
 
 function openExternalSafely(rawUrl: string): void {

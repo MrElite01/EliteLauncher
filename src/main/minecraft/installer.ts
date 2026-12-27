@@ -14,6 +14,9 @@ import { ensureForge172Java8Patch } from './forgePatch'
 import { cancellationSignal, isLaunchCancelled } from './cancel'
 import { ensureElyAuthlibPatch, isElyAuthlibPatched } from './elyAuthlib'
 import { expectedJavaMajor } from './java'
+import { matchesLoaderFamilyId, matchesLoaderVersionId } from './loaderProfile'
+import { resolveInsideDirectory } from './safePath'
+import { replaceFileAtomic } from './atomicFile'
 import {
   findOptiFineProfile,
   installOptiFineProfile,
@@ -480,18 +483,34 @@ async function loadVanillaVersion(
   }
 
   await fs.mkdir(targetDirectory, { recursive: true })
+  // Повреждённый/недописанный профиль без ожидаемого SHA1 (BMCLAPI) иначе
+  // считался бы готовым файлом и не перекачивался.
+  await fs.rm(target, { force: true }).catch(() => undefined)
+  await fs.rm(`${target}.part`, { force: true }).catch(() => undefined)
   const mirrored = [
     `${BMCLAPI}/version/${encodeURIComponent(mcVersion)}/json`,
     `${BMCLAPI_ALT}/version/${encodeURIComponent(mcVersion)}/json`,
   ]
   const urls = mirrorBaseOrder(mirror, mirrored[0]!, mirrored[1]!, entry.url)
+  const officialOnly = entry.url.startsWith('https://')
   await downloadFile(urls, target, {
     expectedSha1: mirror === 'official' ? entry.sha1 : undefined,
     onProgress: (_received, _total) => report('downloading-version', 80, `${mcVersion}.json`),
   })
 
-  const json = await readVersionJson(target)
+  let json = await readVersionJson(target)
+  if (!json && officialOnly && mirror !== 'official') {
+    // Зеркало вернуло страницу ошибки/битый JSON — пробуем официальный источник
+    // с обязательной проверкой SHA1.
+    await fs.rm(target, { force: true }).catch(() => undefined)
+    await downloadFile([entry.url], target, {
+      expectedSha1: entry.sha1,
+      onProgress: (_received, _total) => report('downloading-version', 90, `${mcVersion}.json`),
+    })
+    json = await readVersionJson(target)
+  }
   if (!json) {
+    await fs.rm(target, { force: true }).catch(() => undefined)
     throw new AppException('GAME_FAILED', `Не удалось прочитать профиль ${mcVersion}.`)
   }
   report('downloading-version', 100, `${mcVersion}.json`)
@@ -514,13 +533,19 @@ async function loadLoaderProfile(
     candidates.push(json)
   }
 
+  const loader = instance.loader
+  if (loader === 'vanilla') {
+    throw new LoaderRepairNeededError('Для ванильной версии профиль загрузчика не требуется.')
+  }
   const matching = candidates.filter((candidate) => {
-    const id = candidate.id.toLowerCase()
-    if (!id.includes(instance.loader)) return false
-    return instance.loaderVersion ? id.includes(instance.loaderVersion.toLowerCase()) : true
+    if (!matchesLoaderFamilyId(candidate.id, loader)) return false
+    return instance.loaderVersion
+      ? matchesLoaderVersionId(candidate.id, loader, instance.loaderVersion, instance.mcVersion)
+      : true
   })
-
-  const profile = matching[0] ?? candidates[0]
+  // Профиль другого загрузчика/версии (или чужой mainClass) нельзя подставлять
+  // молча: это приводит к запуску чужого загрузчика. Только точное совпадение.
+  const profile = matching[0]
   if (!profile) {
     throw new LoaderRepairNeededError(
       `Профиль ${instance.loader} не найден. Требуется переустановка загрузчика.`,
@@ -661,7 +686,11 @@ async function installLibraries(
     if (isForeignNative(library.name)) continue
     const artifact = library.downloads?.artifact
     if (artifact) {
-      const target = path.join(librariesDirectory, artifact.path ?? mavenPath(library.name))
+      const relative = artifact.path ?? mavenPath(library.name)
+      const target = resolveInsideDirectory(librariesDirectory, relative)
+      if (!target) {
+        throw new AppException('GAME_FAILED', `Некорректный путь библиотеки: ${relative}`)
+      }
       // Патченный authlib Ely.by имеет другой SHA1 — не даём установщику
       // перекачать оригинал и затереть патч.
       if (isAuthlibLibrary(library.name) && (await isElyAuthlibPatched(target))) {
@@ -679,12 +708,7 @@ async function installLibraries(
         continue
       }
       downloads.push({
-        urls: libraryUrls(
-          mirror,
-          artifact.path ?? mavenPath(library.name),
-          artifact.url,
-          mirrorHealth,
-        ),
+        urls: libraryUrls(mirror, relative, artifact.url, mirrorHealth),
         target,
         sha1: artifact.sha1,
         size: artifact.size,
@@ -693,7 +717,10 @@ async function installLibraries(
     } else if (!library.natives && library.name) {
       // Fabric/Quilt profiles содержат maven-координаты и базу в library.url.
       const relative = mavenRelative(library.name)
-      const target = path.join(librariesDirectory, relative)
+      const target = resolveInsideDirectory(librariesDirectory, relative)
+      if (!target) {
+        throw new AppException('GAME_FAILED', `Некорректная библиотека: ${library.name}`)
+      }
       // Тот же случай, что и выше, но для профилей без downloads.artifact:
       // не перекачиваем оригинал поверх уже пропатченного authlib.
       if (isAuthlibLibrary(library.name) && (await isElyAuthlibPatched(target))) {
@@ -715,7 +742,13 @@ async function installLibraries(
       const native = library.downloads?.classifiers?.[resolved]
       if (native) {
         const relative = native.path ?? `${mavenPath(library.name)}-${resolved}.jar`
-        const target = path.join(librariesDirectory, relative)
+        const target = resolveInsideDirectory(librariesDirectory, relative)
+        if (!target) {
+          throw new AppException(
+            'GAME_FAILED',
+            `Некорректный путь нативной библиотеки: ${relative}`,
+          )
+        }
         downloads.push({
           urls: libraryUrls(mirror, relative, native.url, mirrorHealth),
           target,
@@ -765,10 +798,9 @@ async function patchElyAuthlib(
   const authlibVersion = library.name.split(':')[2]
   if (!authlibVersion) return
 
-  const target = path.join(
-    librariesDirectory,
-    library.downloads?.artifact?.path ?? mavenPath(library.name),
-  )
+  const authlibPath = library.downloads?.artifact?.path ?? mavenPath(library.name)
+  const target = resolveInsideDirectory(librariesDirectory, authlibPath)
+  if (!target || !(await fs.stat(target).catch(() => null))?.isFile()) return
   await ensureElyAuthlibPatch({ jarPath: target, version: authlibVersion }, mcVersion)
 }
 
@@ -799,7 +831,10 @@ async function extractNatives(
     const native = library.downloads?.classifiers?.[resolved]
     if (!native) continue
     const relative = native.path ?? `${mavenPath(library.name)}-${resolved}.jar`
-    const target = path.join(librariesDirectory, relative)
+    const target = resolveInsideDirectory(librariesDirectory, relative)
+    if (!target) {
+      throw new AppException('GAME_FAILED', `Некорректный путь нативной библиотеки: ${relative}`)
+    }
     const urls = libraryUrls(mirror, relative, native.url)
     await downloadFile(urls, target, {
       expectedSha1: native.sha1,
@@ -928,7 +963,10 @@ async function installAssets(
   if (!index) {
     // Повреждённый индекс ресурсов — перекачиваем и пробуем снова.
     await fs.rm(indexTarget, { force: true }).catch(() => undefined)
-    await downloadFile(indexUrls, indexTarget, {})
+    await downloadFile([indexInfo.url], indexTarget, {
+      expectedSha1: indexInfo.sha1,
+      expectedSize: indexInfo.size,
+    })
     index = await readAssetIndex(indexTarget)
   }
   if (!index) {
@@ -1059,31 +1097,82 @@ async function ensureVirtualAssets(
 
   const virtualDirectory = path.join(assetsDirectory, 'virtual', indexInfo.id)
   const marker = path.join(virtualDirectory, '.elite-assets-complete')
-  const existing = await fs.stat(marker).catch(() => null)
-  if (existing?.isFile()) return
+  const expected = new Map<string, { hash: string; size: number }>()
 
-  const objects = Object.entries(index.objects ?? {})
-  await runPool(objects, 12, async ([name, object]) => {
+  for (const [name, object] of Object.entries(index.objects ?? {})) {
     const parts = name
       .replaceAll('\\', '/')
       .split('/')
       .filter((part) => part && part !== '.' && part !== '..')
-    if (parts.length === 0) return
+    if (parts.length === 0) continue
+    expected.set(parts.join('/'), object)
+  }
 
+  // Маркер хранит не просто факт распаковки, а состав файлов: если папку
+  // virtual частично удалили/почистили, недостающие файлы будут восстановлены.
+  let markerValid = false
+  const markerText = await fs.readFile(marker, 'utf8').catch(() => null)
+  if (markerText) {
+    try {
+      const parsed = JSON.parse(markerText) as { version?: unknown; files?: unknown }
+      if (
+        parsed?.version === 1 &&
+        parsed.files &&
+        typeof parsed.files === 'object' &&
+        !Array.isArray(parsed.files)
+      ) {
+        const files = parsed.files as Record<string, unknown>
+        const keys = Object.keys(files)
+        markerValid =
+          keys.length === expected.size &&
+          [...expected].every(([key, object]) => files[key] === object.hash)
+      }
+    } catch {
+      markerValid = false
+    }
+  }
+
+  let changed = !markerValid
+  const resourcesRoot = path.join(assetsDirectory, '..', 'resources')
+
+  await runPool([...expected], 12, async ([key, object]) => {
     const source = path.join(assetsDirectory, 'objects', object.hash.slice(0, 2), object.hash)
-    const virtualTarget = path.join(virtualDirectory, ...parts)
-    await fs.mkdir(path.dirname(virtualTarget), { recursive: true })
-    await fs.copyFile(source, virtualTarget)
+    const virtualTarget = resolveInsideDirectory(virtualDirectory, key)
+    if (!virtualTarget) return
+    const existingVirtual = await fs.stat(virtualTarget).catch(() => null)
+    if (!existingVirtual?.isFile() || existingVirtual.size !== object.size) {
+      await fs.mkdir(path.dirname(virtualTarget), { recursive: true })
+      await fs.copyFile(source, virtualTarget)
+      changed = true
+    }
 
     if (index.map_to_resources) {
-      const resourcesTarget = path.join(assetsDirectory, '..', 'resources', ...parts)
-      await fs.mkdir(path.dirname(resourcesTarget), { recursive: true })
-      await fs.copyFile(source, resourcesTarget)
+      const resourcesTarget = resolveInsideDirectory(resourcesRoot, key)
+      if (!resourcesTarget) return
+      const existingResource = await fs.stat(resourcesTarget).catch(() => null)
+      if (!existingResource?.isFile() || existingResource.size !== object.size) {
+        await fs.mkdir(path.dirname(resourcesTarget), { recursive: true })
+        await fs.copyFile(source, resourcesTarget)
+        changed = true
+      }
     }
   })
 
+  if (!changed) return
   await fs.mkdir(virtualDirectory, { recursive: true })
-  await fs.writeFile(marker, `${objects.length}\n`, 'utf8')
+  const payload = JSON.stringify({
+    version: 1,
+    files: Object.fromEntries([...expected].map(([key, object]) => [key, object.hash])),
+  })
+  const temporary = `${marker}.${process.pid}.${Date.now().toString(36)}.${Math.random()
+    .toString(36)
+    .slice(2, 8)}.tmp`
+  try {
+    await fs.writeFile(temporary, `${payload}\n`, 'utf8')
+    await replaceFileAtomic(temporary, marker)
+  } finally {
+    await fs.rm(temporary, { force: true }).catch(() => undefined)
+  }
 }
 
 async function readAssetIndex(target: string): Promise<AssetIndex | null> {
@@ -1161,7 +1250,10 @@ async function installLogging(
   if (!client) return undefined
 
   const directory = path.join(assetsDirectory, 'log_configs')
-  const target = path.join(directory, client.file.id)
+  const target = resolveInsideDirectory(directory, client.file.id)
+  if (!target) {
+    throw new AppException('GAME_FAILED', 'Некорректный идентификатор файла logging в профиле.')
+  }
   await fs.mkdir(directory, { recursive: true })
   const hash = client.file.sha1 ?? ''
   const primaryLog = hash ? `${BMCLAPI}/assets/${hash.slice(0, 2)}/${hash}` : ''
@@ -1189,7 +1281,8 @@ function ruleMatches(rule: ArgumentRule): boolean {
   if (rule.os) {
     if (rule.os.name && rule.os.name !== osName()) return false
     if (rule.os.arch) {
-      const arch = process.arch === 'x64' ? 'x86_64' : process.arch
+      const arch =
+        process.arch === 'x64' ? 'x86_64' : process.arch === 'ia32' ? 'x86' : process.arch
       if (rule.os.arch !== arch) return false
     }
   }

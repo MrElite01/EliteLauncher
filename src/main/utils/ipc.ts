@@ -1,4 +1,4 @@
-import { ipcMain, type IpcMainInvokeEvent } from 'electron'
+import { ipcMain, type IpcMainInvokeEvent, type WebFrameMain } from 'electron'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { AppError, AppErrorCode, IpcResult } from '@shared/ipc'
@@ -37,17 +37,56 @@ function toAppError(error: unknown, fallbackCode: AppErrorCode): AppError {
 }
 
 /**
- * Проверяем, что вызов пришёл из нашего renderer, а не из встроенного webview
- * или сторонней страницы. Дополнительная линия защиты поверх contextIsolation.
+ * Проверяем, что URL принадлежит нашему renderer:
+ * - в dev-режиме сравниваем точный origin ELECTRON_RENDERER_URL (а не префикс
+ *   строки, иначе `http://localhost:5173@evil.com` обошёл бы проверку);
+ * - в собранной версии — точный file-URL собранного index.html.
+ */
+export function isTrustedRendererUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false
+
+  try {
+    const target = new URL(rawUrl)
+    const devUrl = process.env.ELECTRON_RENDERER_URL
+
+    if (devUrl) {
+      const allowed = new URL(devUrl)
+      if (allowed.protocol !== 'http:' && allowed.protocol !== 'https:') return false
+      return target.protocol === allowed.protocol && target.origin === allowed.origin
+    }
+
+    if (target.protocol !== 'file:') return false
+    const allowed = new URL(
+      pathToFileURL(path.join(__dirname, '../renderer/index.html')).toString(),
+    )
+    return (
+      target.host === allowed.host &&
+      target.pathname === allowed.pathname &&
+      target.search === allowed.search
+    )
+  } catch {
+    return false
+  }
+}
+
+function isMainFrame(frame: WebFrameMain, sender: IpcMainInvokeEvent['sender']): boolean {
+  if (frame.parent !== null) return false
+  const main = sender.mainFrame
+  if (!main) return false
+  if (frame === main) return true
+  return frame.processId === main.processId && frame.routingId === main.routingId
+}
+
+/**
+ * Проверяем, что вызов пришёл из нашего renderer (главного фрейма), а не из
+ * встроенного iframe/webview или сторонней страницы. Дополнительная линия
+ * защиты поверх contextIsolation.
  */
 function isTrustedSender(event: IpcMainInvokeEvent): boolean {
-  const frameUrl = event.senderFrame?.url ?? ''
-  const devUrl = process.env.ELECTRON_RENDERER_URL
-
-  if (devUrl) return frameUrl.startsWith(devUrl)
-
-  const rendererUrl = pathToFileURL(path.join(__dirname, '../renderer/index.html')).toString()
-  return frameUrl === rendererUrl
+  const frame = event.senderFrame
+  if (!frame) return false
+  if (!isMainFrame(frame, event.sender)) return false
+  return isTrustedRendererUrl(frame.url)
 }
 
 export function registerHandler<TResult>(

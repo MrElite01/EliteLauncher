@@ -8,8 +8,9 @@ import type {
   Instance,
 } from '@shared/types/instance'
 import { useI18n } from '../../i18n'
+import { dropFileLoaderCompatibility, type CompatibilityCheck } from '../../lib/compatibility'
 import { describeError } from '../../lib/errors'
-import { pluralizeRu } from '../../lib/format'
+import { formatDropKindWord } from '../../lib/format'
 import { cn } from '../../lib/utils'
 import { Button } from '../ui/Button'
 import { Modal } from '../ui/Modal'
@@ -51,17 +52,7 @@ const FOLDERS: Record<ContentKind, string> = {
 }
 
 function kindWord(kind: ContentKind | null, count: number, language: Language): string {
-  if (language === 'en') {
-    if (!kind) return count === 1 ? 'file' : 'files'
-    if (kind === 'mod') return count === 1 ? 'mod' : 'mods'
-    if (kind === 'shader') return count === 1 ? 'shader' : 'shaders'
-    return count === 1 ? 'resource pack' : 'resource packs'
-  }
-
-  if (!kind) return pluralizeRu(count, ['файл', 'файла', 'файлов'])
-  if (kind === 'mod') return pluralizeRu(count, ['мод', 'мода', 'модов'])
-  if (kind === 'shader') return pluralizeRu(count, ['шейдер', 'шейдера', 'шейдеров'])
-  return pluralizeRu(count, ['ресурспак', 'ресурспака', 'ресурспаков'])
+  return formatDropKindWord(kind ?? 'file', count, language)
 }
 
 export function FileDropModal({
@@ -102,20 +93,40 @@ export function FileDropModal({
     [prompt, removed],
   )
 
-  const duplicates = useMemo(
-    () => activeFiles.filter((file) => Boolean(file.duplicate)),
-    [activeFiles],
+  // Неизвестные архивы не считаем несовместимыми: для них пользователь сам
+  // выбирает папку установки в блоке «Неизвестные архивы». Дубликаты сюда не
+  // попадают: они пропускаются до открытия окна. Проверяем только загрузчик
+  // модов, чтобы несовпадение версии Minecraft не показывало предупреждение.
+  const compatibility = useMemo(() => {
+    const map = new Map<string, CompatibilityCheck>()
+    if (!prompt) return map
+    for (const file of activeFiles) {
+      if (file.kind === 'unknown') continue
+      if (file.inspectionError) {
+        map.set(file.path, { compatible: false, reason: file.inspectionError })
+        continue
+      }
+      map.set(file.path, dropFileLoaderCompatibility(file, prompt.instance, t))
+    }
+    return map
+  }, [prompt, activeFiles, t])
+
+  const primaryFiles = useMemo(
+    () =>
+      activeFiles.filter(
+        (file) => file.kind === 'unknown' || compatibility.get(file.path)?.compatible !== false,
+      ),
+    [activeFiles, compatibility],
   )
-  const primaryFiles = useMemo(() => {
-    const duplicatePaths = new Set(duplicates.map((file) => file.path))
-    return activeFiles.filter((file) => !duplicatePaths.has(file.path))
-  }, [activeFiles, duplicates])
 
   if (!prompt) return null
 
   const { instance } = prompt
   const files = activeFiles
   const removedFiles = prompt.files.filter((file) => removed.has(file.path))
+  const incompatibleFiles = files.filter(
+    (file) => file.kind !== 'unknown' && compatibility.get(file.path)?.compatible === false,
+  )
   const hasUnknown = files.some((file) => file.kind === 'unknown')
   const uniqueKinds = new Set(files.map((file) => effectiveKind(file)))
   const commonKind =
@@ -125,8 +136,7 @@ export function FileDropModal({
         : (files[0]?.kind ?? null)
       : null
   const titleWord = kindWord(commonKind, files.length, language)
-  const hasDuplicates = duplicates.length > 0
-  const duplicateTitle = t('drop.duplicatesTitle', { count: duplicates.length })
+  const hasIncompatible = incompatibleFiles.length > 0
 
   const title = t('drop.batchTitle', {
     count: files.length,
@@ -134,18 +144,31 @@ export function FileDropModal({
     version: instance.name,
   })
 
-  const primaryLabel = hasDuplicates ? t('drop.removeDuplicates') : t('drop.install')
+  const primaryLabel = hasIncompatible ? t('drop.installCompatible') : t('drop.install')
 
-  const makeEntry = (file: InspectedDropFile): ImportFileEntry => ({
-    path: file.path,
-    kind: effectiveKind(file),
-  })
+  const warningReason = (file: InspectedDropFile): string | undefined => {
+    if (file.kind === 'unknown') return undefined
+    const check = compatibility.get(file.path)
+    return check && !check.compatible ? check.reason : undefined
+  }
+
+  const makeEntry = (file: InspectedDropFile, forced = false): ImportFileEntry => {
+    const reason = forced ? warningReason(file) : undefined
+    return {
+      path: file.path,
+      kind: effectiveKind(file),
+      ...(reason ? { forced: true, reason } : {}),
+    }
+  }
 
   const install = async (mode: 'primary' | 'all'): Promise<void> => {
     setBusy(true)
     setError(null)
     try {
-      const entries = mode === 'all' ? files.map(makeEntry) : primaryFiles.map(makeEntry)
+      const entries =
+        mode === 'all'
+          ? files.map((file) => makeEntry(file, true))
+          : primaryFiles.map((file) => makeEntry(file))
       await onInstall(entries)
       // Окно закрывает или заменяет на следующее сам родитель после установки.
     } catch (cause) {
@@ -176,7 +199,7 @@ export function FileDropModal({
 
   const unknownFiles = files.filter((file) => file.kind === 'unknown')
   const canInstall = primaryFiles.length > 0
-  const showInstallAnyway = hasDuplicates
+  const showInstallAnyway = incompatibleFiles.length > 0
 
   return (
     <>
@@ -293,33 +316,33 @@ export function FileDropModal({
             </p>
           )}
 
-          {duplicates.length > 0 && (
+          {incompatibleFiles.length > 0 && (
             <SmartGroup
-              title={duplicateTitle}
+              title={t('drop.incompatibleTitle', { count: incompatibleFiles.length })}
               icon={<AlertTriangle size={14} />}
               tone="warning"
-              entries={duplicates.map((file) => ({
+              entries={incompatibleFiles.map((file) => ({
                 id: file.path,
                 title: file.fileName,
-                subtitle: t('drop.reasonDuplicate', {
-                  file: file.duplicate?.existingFile ?? '?',
-                  folder: file.duplicate?.folder ?? '',
-                }),
+                subtitle: compatibility.get(file.path)?.reason,
               }))}
               onExpand={() =>
                 expand(
-                  duplicateTitle,
-                  duplicates.map((file) => ({
+                  t('drop.incompatibleTitle', { count: incompatibleFiles.length }),
+                  incompatibleFiles.map((file) => ({
                     id: file.path,
                     title: file.fileName,
-                    subtitle: t('drop.reasonDuplicate', {
-                      file: file.duplicate?.existingFile ?? '?',
-                      folder: file.duplicate?.folder ?? '',
-                    }),
+                    subtitle: compatibility.get(file.path)?.reason,
                   })),
                 )
               }
             />
+          )}
+
+          {!canInstall && showInstallAnyway && (
+            <p className="rounded border border-warning/35 bg-warning/[0.07] px-2.5 py-2 text-[10px] leading-relaxed text-warning">
+              {t('drop.noCompatibleHint')}
+            </p>
           )}
 
           {error && (

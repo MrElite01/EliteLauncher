@@ -103,29 +103,38 @@ function normalizeEntry(value: unknown): ModLibraryEntry | null {
 function writeFile(data: ModLibraryFile): void {
   const target = libraryPath()
   const temporary = `${target}.${process.pid}.tmp`
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  fs.writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
   try {
-    fs.renameSync(temporary, target)
-    return
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
+    try {
+      fs.renameSync(temporary, target)
+      return
+    } catch (error) {
+      logger.warn('Не удалось атомарно заменить mod-library.json, пробуем копирование', error)
+    }
+    try {
+      fs.copyFileSync(temporary, target)
+    } finally {
+      try {
+        fs.rmSync(temporary, { force: true })
+      } catch (cleanupError) {
+        logger.warn('Не удалось удалить временный файл mod-library.json', cleanupError)
+      }
+    }
   } catch (error) {
-    logger.warn('Не удалось атомарно заменить mod-library.json, пробуем копирование', error)
-  }
-
-  try {
-    fs.copyFileSync(temporary, target)
-    fs.rmSync(temporary, { force: true })
-  } catch (error) {
-    logger.error('Не удалось записать mod-library.json, данные остались в tmp-файле', {
-      temporary,
-      error,
-    })
+    try {
+      fs.rmSync(temporary, { force: true })
+    } catch {
+      // Не удалось очистить временный файл — исходная ошибка важнее.
+    }
+    logger.error('Не удалось записать mod-library.json', error)
+    throw error
   }
 }
 
 function save(data: ModLibraryFile): ModLibrarySnapshot {
-  cache = data
   writeFile(data)
+  cache = data
   return snapshot(data)
 }
 

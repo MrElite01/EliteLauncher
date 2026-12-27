@@ -124,6 +124,22 @@ const ACTION_HANDLERS: Record<HotkeyAction, () => void> = {
 /** Эти действия работают даже во время ввода текста; остальные — только вне полей. */
 const TYPING_ALLOWED_ACTIONS = new Set<HotkeyAction>(['refresh', 'createInstance', 'openSettings'])
 
+function isModalOpen(): boolean {
+  const ui = useUiStore.getState()
+  return Boolean(
+    ui.createOpen ||
+    ui.groupsOpen ||
+    ui.settingsInstanceId ||
+    ui.renameInstanceId ||
+    ui.libraryInstanceId ||
+    ui.deleteInstanceId ||
+    ui.detailsInstanceId ||
+    ui.shortcutInstanceId ||
+    ui.iconInstanceId ||
+    ui.copyInstanceId,
+  )
+}
+
 export function useHotkeys(): void {
   const [serverHotkeys, setServerHotkeys] = useState<InstanceServerHotkey[]>([])
   /** Код физической клавиши → каноническое имя, пока клавиша зажата. */
@@ -148,6 +164,9 @@ export function useHotkeys(): void {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (isHotkeyCapturing()) return
+      // Пока открыта модалка (создание, настройки, удаление и т.п.),
+      // глобальные горячие клавиши не должны срабатывать за ней.
+      if (isModalOpen()) return
 
       const target = event.target as HTMLElement | null
       const isTyping =

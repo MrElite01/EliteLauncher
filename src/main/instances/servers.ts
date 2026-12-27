@@ -14,11 +14,14 @@ import {
 import { AppException } from '../utils/ipc'
 import { listInstances, readInstanceById } from './instanceScanner'
 import { minecraftDirectory } from './worlds'
+import { modifiedUtf8ByteLength, writeFileAtomic } from './fsSafe'
 
 const FILE_NAME = 'servers.dat'
 const HOTKEYS_FILE = 'elite-server-hotkeys.json'
 const MAX_SERVERS = 100
 const MAX_ICON_LENGTH = 400_000
+/** NBT-строка хранит длину в 16 битах (modified UTF-8), иначе файл не записать. */
+const MAX_NBT_STRING_BYTES = 65_535
 const MAX_HOTKEY_LENGTH = 64
 
 function isRecord(value: NbtValue | undefined): value is Record<string, NbtValue> {
@@ -67,10 +70,7 @@ async function readHotkeyMap(directory: string): Promise<Record<string, string>>
 async function writeHotkeyMap(directory: string, hotkeys: Record<string, string>): Promise<void> {
   await fs.mkdir(directory, { recursive: true })
   const file = path.join(directory, HOTKEYS_FILE)
-  const temporary = `${file}.tmp`
-  const body = `${JSON.stringify(hotkeys, null, 2)}\n`
-  await fs.writeFile(temporary, body, 'utf8')
-  await fs.rename(temporary, file)
+  await writeFileAtomic(file, `${JSON.stringify(hotkeys, null, 2)}\n`)
 }
 
 /** Список серверов из .minecraft/servers.dat. */
@@ -107,8 +107,15 @@ function validateServer(raw: unknown): InstanceServer {
   }
   const rawName = typeof data.name === 'string' ? data.name.trim() : ''
   const name = (rawName || ip).slice(0, 64)
+  // Иконка — base64 PNG в NBT-строке. Длиннее 65535 байт modified UTF-8 её
+  // нельзя записать в servers.dat, поэтому такие значения отбрасываем.
+  const rawIcon = typeof data.icon === 'string' ? data.icon : ''
   const icon =
-    typeof data.icon === 'string' && data.icon.length <= MAX_ICON_LENGTH ? data.icon : undefined
+    rawIcon &&
+    rawIcon.length <= MAX_ICON_LENGTH &&
+    modifiedUtf8ByteLength(rawIcon) <= MAX_NBT_STRING_BYTES
+      ? rawIcon
+      : undefined
   const hotkey = normalizeHotkey(data.hotkey).slice(0, MAX_HOTKEY_LENGTH)
 
   return {
@@ -191,9 +198,7 @@ export async function saveServers(
   const directory = minecraftDirectory(instanceId)
   await fs.mkdir(directory, { recursive: true })
   const file = path.join(directory, FILE_NAME)
-  const temporary = `${file}.tmp`
-  await fs.writeFile(temporary, buildServersFile(servers))
-  await fs.rename(temporary, file)
+  await writeFileAtomic(file, buildServersFile(servers))
 
   const hotkeys: Record<string, string> = {}
   for (const server of servers) {

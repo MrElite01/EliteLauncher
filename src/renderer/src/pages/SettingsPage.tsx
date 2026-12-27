@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   Coffee,
@@ -19,7 +19,7 @@ import {
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react'
-import type { Language } from '@shared/constants'
+import { LANGUAGES, LANGUAGE_NATIVE_NAMES, type Language } from '@shared/constants'
 import {
   DEFAULT_HOTKEYS,
   HOTKEY_ACTIONS,
@@ -45,6 +45,7 @@ import { HotkeyInput } from '../components/settings/HotkeyInput'
 import { InstanceIcon } from '../components/instances/InstanceIcon'
 import { Badge } from '../components/ui/Badge'
 import { Button, IconButton } from '../components/ui/Button'
+import { FloatingSelect, type FloatingSelectOption } from '../components/ui/FloatingSelect'
 import { Modal } from '../components/ui/Modal'
 import { SegmentedControl, type SegmentOption } from '../components/ui/SegmentedControl'
 import { Switch } from '../components/ui/Switch'
@@ -54,6 +55,12 @@ type Tab = 'general' | 'game' | 'java' | 'network' | 'hotkeys' | 'about'
 
 /** Результат поиска Java кэшируется между открытиями настроек. */
 let javaCache: JavaDetectionResult | null = null
+/** Настройка javaPath, для которой снят javaCache: при её смене кэш невалиден. */
+let javaCachePath: string | null = null
+
+function readJavaCache(javaPath: string): JavaDetectionResult | null {
+  return javaCache && javaCachePath === javaPath ? javaCache : null
+}
 
 const TABS: {
   id: Tab
@@ -73,6 +80,12 @@ const TABS: {
   { id: 'about', label: 'settings.tabAbout' },
 ]
 
+/** Языки показываем на самих языках, чтобы их было легко узнать. */
+const LANGUAGE_OPTIONS: FloatingSelectOption[] = LANGUAGES.map((code) => ({
+  value: code,
+  label: LANGUAGE_NATIVE_NAMES[code],
+}))
+
 export default function SettingsPage() {
   const { t } = useI18n()
   const settings = useSettingsStore((state) => state.settings)
@@ -85,6 +98,8 @@ export default function SettingsPage() {
   const [tab, setTab] = useState<Tab>('general')
   const [info, setInfo] = useState<AppInfo | null>(null)
   const [choosingFolder, setChoosingFolder] = useState(false)
+  /** Синхронная защита от гонки blur/выбора папки (state обновляется позже). */
+  const folderBusyRef = useRef(false)
   const [defaultIconOpen, setDefaultIconOpen] = useState(false)
   const [resetArmed, setResetArmed] = useState(false)
   const [uninstallOpen, setUninstallOpen] = useState(false)
@@ -174,6 +189,8 @@ export default function SettingsPage() {
   }
 
   const chooseFolder = async (): Promise<void> => {
+    if (folderBusyRef.current) return
+    folderBusyRef.current = true
     setChoosingFolder(true)
     try {
       const path = await ipc.settings.chooseInstancesDirectory()
@@ -188,17 +205,29 @@ export default function SettingsPage() {
     } catch (error) {
       notify.error(t('settings.folderErrorTitle'), describeError(error, t))
     } finally {
+      folderBusyRef.current = false
       setChoosingFolder(false)
     }
   }
 
   const saveDirectory = async (): Promise<void> => {
-    const next = directoryDraft.trim()
-    if (!next) {
+    // Пока открыт диалог выбора папки или идёт сохранение, blur поля не должен
+    // параллельно записывать устаревший черновик поверх выбранного пути.
+    if (folderBusyRef.current) {
       setDirectoryDraft(settings.instancesDirectory)
       return
     }
-    if (next === settings.instancesDirectory) return
+    const next = directoryDraft.trim()
+    const actual = useSettingsStore.getState().settings.instancesDirectory
+    if (!next) {
+      setDirectoryDraft(actual)
+      return
+    }
+    if (next === actual) {
+      setDirectoryDraft(actual)
+      return
+    }
+    folderBusyRef.current = true
     setChoosingFolder(true)
     try {
       if (await applyPatch({ instancesDirectory: next })) {
@@ -210,10 +239,13 @@ export default function SettingsPage() {
           t('settings.folderChangedTitle'),
           t('settings.folderChangedDesc', { path: next }),
         )
+      } else {
+        setDirectoryDraft(actual)
       }
     } catch (error) {
       notify.error(t('settings.folderErrorTitle'), describeError(error, t))
     } finally {
+      folderBusyRef.current = false
       setChoosingFolder(false)
     }
   }
@@ -261,13 +293,21 @@ export default function SettingsPage() {
       return
     }
 
+    const nextJavaPath = javaDraft.javaPath.trim()
     const saved = await applyPatch({
-      javaPath: javaDraft.javaPath.trim(),
+      javaPath: nextJavaPath,
       minMemoryMb: min,
       maxMemoryMb: max,
       jvmArgs: javaDraft.jvmArgs.trim(),
     })
-    if (saved) notify.success(t('settings.savedTitle'), t('settings.savedDesc'))
+    if (saved) {
+      // Смена пути к Java делает прежний результат поиска неактуальным.
+      if (useSettingsStore.getState().settings.javaPath !== javaCachePath) {
+        javaCache = null
+        javaCachePath = null
+      }
+      notify.success(t('settings.savedTitle'), t('settings.savedDesc'))
+    }
   }
 
   const saveGameResolution = async (): Promise<void> => {
@@ -336,14 +376,17 @@ export default function SettingsPage() {
 
   const detectJava = useCallback(
     async (force = false): Promise<void> => {
-      if (!force && javaCache) {
-        setJavaInfo(javaCache)
+      const javaPath = useSettingsStore.getState().settings.javaPath
+      const cached = readJavaCache(javaPath)
+      if (!force && cached) {
+        setJavaInfo(cached)
         return
       }
       setDetectingJava(true)
       try {
         const result = await ipc.game.javaDetect(undefined, force)
         javaCache = result
+        javaCachePath = javaPath
         setJavaInfo(result)
       } catch (error) {
         notify.error(t('common.error'), describeError(error, t))
@@ -358,12 +401,13 @@ export default function SettingsPage() {
   // в настройки — раньше именно это вызывало фриз при смене темы.
   useEffect(() => {
     if (tab !== 'java') return
-    if (javaCache) {
-      setJavaInfo(javaCache)
+    const cached = readJavaCache(settings.javaPath)
+    if (cached) {
+      setJavaInfo(cached)
       return
     }
     void detectJava()
-  }, [tab, detectJava])
+  }, [tab, detectJava, settings.javaPath])
 
   const chooseJava = async (): Promise<void> => {
     try {
@@ -371,6 +415,8 @@ export default function SettingsPage() {
       if (!path) return
       setJavaDraft((current) => ({ ...current, javaPath: path }))
       const result = await ipc.game.javaDetect()
+      javaCache = result
+      javaCachePath = useSettingsStore.getState().settings.javaPath
       setJavaInfo(result)
     } catch (error) {
       notify.error(t('common.error'), describeError(error, t))
@@ -386,11 +432,6 @@ export default function SettingsPage() {
       notify.error(t('common.error'), describeError(error, t))
     }
   }
-
-  const languageOptions: SegmentOption<Language>[] = [
-    { value: 'ru', label: t('settings.russian') },
-    { value: 'en', label: t('settings.english') },
-  ]
 
   const concurrencyOptions = Array.from(
     new Set([4, 6, 8, 10, 12, 16, settings.downloadConcurrency]),
@@ -449,11 +490,24 @@ export default function SettingsPage() {
               <SettingRow
                 title={t('settings.language')}
                 control={
-                  <SegmentedControl
+                  <FloatingSelect
                     value={settings.language}
-                    options={languageOptions}
-                    onChange={(language) => void applyPatch({ language })}
+                    options={LANGUAGE_OPTIONS}
+                    onChange={(language) => void applyPatch({ language: language as Language })}
+                    placeholder={t('settings.language')}
                     ariaLabel={t('settings.language')}
+                    className="w-48"
+                  />
+                }
+              />
+              <SettingRow
+                title={t('settings.minecraftLanguage')}
+                description={t('settings.minecraftLanguageDesc')}
+                control={
+                  <Switch
+                    checked={settings.syncMinecraftLanguage}
+                    onCheckedChange={(value) => void applyPatch({ syncMinecraftLanguage: value })}
+                    label={t('settings.minecraftLanguage')}
                   />
                 }
               />
@@ -483,7 +537,12 @@ export default function SettingsPage() {
                     aria-label={t('settings.instancesDirectory')}
                     title={settings.instancesDirectory}
                   />
-                  <Button size="sm" onClick={() => void chooseFolder()} disabled={choosingFolder}>
+                  <Button
+                    size="sm"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => void chooseFolder()}
+                    disabled={choosingFolder}
+                  >
                     <FolderCog size={12} />
                     {t('settings.changeFolder')}
                   </Button>
@@ -1064,7 +1123,9 @@ export default function SettingsPage() {
                 title={t('settings.version')}
                 description={info?.isPackaged ? t('settings.packaged') : t('settings.devMode')}
                 control={
-                  <span className="font-mono text-xs text-muted">v{info?.version ?? '0.3.5'}</span>
+                  <span className="font-mono text-xs text-muted">
+                    v{info?.version ?? '0.4.0-beta'}
+                  </span>
                 }
               />
 

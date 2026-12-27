@@ -51,6 +51,20 @@ nsis:
   # Установка для текущего пользователя не требует прав администратора,
   # поэтому неподписанный elevate.exe в установщик не встраиваем.
   packElevateHelper: false
+  # Выбор языка в установщике; выбранный язык лаунчер подхватит при первом запуске.
+  displayLanguageSelector: true
+  installerLanguages:
+    - en_US
+    - ru_RU
+    - de_DE
+    - fr_FR
+    - es_ES
+    - it_IT
+    - pt_BR
+    - pl_PL
+    - tr_TR
+    - zh_CN
+  include: installer-language.nsh
 
 publish:
   provider: github

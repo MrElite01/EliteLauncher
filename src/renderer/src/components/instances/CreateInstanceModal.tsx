@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { Check, ChevronDown, FileArchive, Plus, RefreshCw, Sparkles, Upload, X } from 'lucide-react'
-import { INSTANCE_NAME_MAX_LENGTH } from '@shared/constants'
+import { INSTANCE_NAME_MAX_LENGTH, LANGUAGE_LOCALES, type Language } from '@shared/constants'
 import {
   defaultInstanceName,
   LOADER_ORDER,
@@ -845,10 +845,10 @@ export function CreateInstanceModal() {
   )
 }
 
-function formatVersionDate(value: string, language: 'ru' | 'en'): string {
+function formatVersionDate(value: string, language: Language): string {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return ''
-  return new Intl.DateTimeFormat(language === 'ru' ? 'ru-RU' : 'en-US', {
+  return new Intl.DateTimeFormat(LANGUAGE_LOCALES[language], {
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',

@@ -66,6 +66,14 @@ function isValidId(value: string): boolean {
   return /^[a-z0-9]{4,40}$/.test(value)
 }
 
+/** Проверяет ключ пользовательского значка и возвращает его безопасный id. */
+export function customIconIdFromKey(rawKey: unknown): string | null {
+  const key = typeof rawKey === 'string' ? rawKey.trim() : ''
+  if (!key.startsWith(CUSTOM_ICON_PREFIX)) return null
+  const id = key.slice(CUSTOM_ICON_PREFIX.length)
+  return isValidId(id) ? id : null
+}
+
 function iconPath(id: string): string {
   return path.join(iconsDirectory(), `${id}.png`)
 }
@@ -164,18 +172,17 @@ export async function addCustomIcon(): Promise<CustomIcon | null> {
   return toCustomIcon(id, displayName, png)
 }
 
-/** Удаляет значок. Версии, которые его использовали, должен поправить IPC-слой. */
+/**
+ * Удаляет файл и запись значка. Версии и настройки, которые его использовали,
+ * должен поправить IPC-слой (до или независимо от наличия файла).
+ */
 export async function removeCustomIcon(rawKey: unknown): Promise<void> {
-  const key = typeof rawKey === 'string' ? rawKey.trim() : ''
-  if (!key.startsWith(CUSTOM_ICON_PREFIX)) {
+  const id = customIconIdFromKey(rawKey)
+  if (!id) {
     throw new AppException('VALIDATION_FAILED', 'Некорректный значок.')
   }
 
-  const id = key.slice(CUSTOM_ICON_PREFIX.length)
-  if (!isValidId(id)) {
-    throw new AppException('VALIDATION_FAILED', 'Некорректный значок.')
-  }
-
+  // force: true не падает, если файл уже удалён вручную.
   await fs.rm(iconPath(id), { force: true })
   await withMetaLock(async () => {
     const meta = await readMeta()

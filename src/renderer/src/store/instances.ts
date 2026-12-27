@@ -105,7 +105,7 @@ export const useInstancesStore = create<InstancesStore>((set, get) => ({
       )
     })
 
-    await Promise.allSettled(
+    const results = await Promise.allSettled(
       updates.map((instance) =>
         ipc.instances.update(instance.id, {
           order: instance.order,
@@ -113,6 +113,25 @@ export const useInstancesStore = create<InstancesStore>((set, get) => ({
         }),
       ),
     )
+    const failed = results.find((result) => result.status === 'rejected')
+    if (failed) {
+      // Хотя бы одно сохранение не прошло: прежний порядок на диске мог
+      // остаться частично — возвращаем и экран, и диск к состоянию до drag.
+      set({ instances: current })
+      await Promise.allSettled(
+        updates.map((instance) => {
+          const previous = byId.get(instance.id)
+          if (!previous) return Promise.resolve()
+          return ipc.instances.update(previous.id, {
+            order: previous.order,
+            groupId: previous.groupId ?? '',
+          })
+        }),
+      )
+      throw failed.reason instanceof Error
+        ? failed.reason
+        : new Error('Не удалось сохранить порядок версий.')
+    }
   },
 
   addInstance: async (input) => {

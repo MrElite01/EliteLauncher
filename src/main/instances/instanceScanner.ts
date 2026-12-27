@@ -13,6 +13,7 @@ import {
 } from '@shared/types/instance'
 import { getSettings } from '../store/settings'
 import { AppException } from '../utils/ipc'
+import { logger } from '../utils/logger'
 import { applyLoaderProfile, isForgeOptiFineCompatible, removeLoaderProfiles } from './loaders'
 import { createLoaderReporter } from './loaderProgress'
 import { readModIssues } from './modIssues'
@@ -278,20 +279,35 @@ export async function ensureOptiFineForgeCompatibility(
     const mods = await fs.readdir(path.join(directory, MC_DIR, 'mods')).catch(() => [])
     if (!mods.some((name) => /^optifine.*\.jar$/i.test(name))) return null
 
-    await removeLoaderProfiles(directory, current.mcVersion, 'forge')
-    const reporter = createLoaderReporter(id, 'forge')
-    const loaderVersion = await applyLoaderProfile(
-      directory,
-      current.mcVersion,
-      'forge',
-      undefined,
-      (stage, percent, detail) => {
-        reporter(stage, percent, detail)
-        onProgress?.(percent, detail)
-      },
-    )
-    await writeCfg(directory, { ...current, loaderVersion })
-    return (await readInstance(id)) ?? { ...current, loaderVersion }
+    try {
+      await removeLoaderProfiles(directory, current.mcVersion, 'forge')
+      const reporter = createLoaderReporter(id, 'forge')
+      const loaderVersion = await applyLoaderProfile(
+        directory,
+        current.mcVersion,
+        'forge',
+        undefined,
+        (stage, percent, detail) => {
+          reporter(stage, percent, detail)
+          onProgress?.(percent, detail)
+        },
+      )
+      await writeCfg(directory, { ...current, loaderVersion })
+      return (await readInstance(id)) ?? { ...current, loaderVersion }
+    } catch (error) {
+      // Профиль Forge уже удалён — возвращаем прежнюю сборку, чтобы версия
+      // не осталась без рабочего профиля.
+      await applyLoaderProfile(
+        directory,
+        current.mcVersion,
+        'forge',
+        current.loaderVersion,
+        () => undefined,
+      ).catch((rollbackError: unknown) => {
+        logger.warn('Не удалось восстановить профиль Forge', rollbackError)
+      })
+      throw error
+    }
   })
 }
 
@@ -336,17 +352,38 @@ async function setLoaderLocked(
       loaderVersion: undefined,
     })
   } else {
-    if (current.loader !== 'vanilla' && current.loader !== loader) {
-      await removeLoaderProfiles(directory, current.mcVersion, current.loader)
+    const previousLoader = current.loader
+    const previousVersion = current.loaderVersion
+    let removedPrevious = false
+    if (previousLoader !== 'vanilla' && previousLoader !== loader) {
+      await removeLoaderProfiles(directory, current.mcVersion, previousLoader)
+      removedPrevious = true
     }
-    const loaderVersion = await applyLoaderProfile(
-      directory,
-      current.mcVersion,
-      loader,
-      requestedVersion || undefined,
-      createLoaderReporter(id, loader),
-    )
-    await writeCfg(directory, { ...current, name: autoName, loader, loaderVersion })
+    try {
+      const loaderVersion = await applyLoaderProfile(
+        directory,
+        current.mcVersion,
+        loader,
+        requestedVersion || undefined,
+        createLoaderReporter(id, loader),
+      )
+      await writeCfg(directory, { ...current, name: autoName, loader, loaderVersion })
+    } catch (error) {
+      // Если установка нового загрузчика сорвалась уже после удаления старого,
+      // возвращаем профиль прежнего: instance.cfg всё ещё указывает на него.
+      if (removedPrevious && previousLoader !== 'vanilla') {
+        await applyLoaderProfile(
+          directory,
+          current.mcVersion,
+          previousLoader,
+          previousVersion,
+          () => undefined,
+        ).catch((rollbackError: unknown) => {
+          logger.warn('Не удалось восстановить профиль прежнего загрузчика', rollbackError)
+        })
+      }
+      throw error
+    }
   }
 
   const updated = await readInstance(id)
@@ -434,8 +471,12 @@ async function readInstance(id: string): Promise<Instance | null> {
     playtimeSeconds: numberOr(cfg.totalTimePlayed ?? cfg.playtimeSeconds, 0),
     running: false,
     modIssues,
-    minMemoryMb: numberOr(cfg.minMemoryMb, 1024),
-    maxMemoryMb: numberOr(cfg.maxMemoryMb, 4096),
+    minMemoryMb: clamp(numberOr(cfg.minMemoryMb, 1024), 512, 65536),
+    maxMemoryMb: clamp(
+      numberOr(cfg.maxMemoryMb, 4096),
+      clamp(numberOr(cfg.minMemoryMb, 1024), 512, 65536),
+      65536,
+    ),
     javaPath: cfg.javaPath?.trim() || undefined,
     jvmArgs: cfg.jvmArgs?.trim() || undefined,
     gameArgs: cfg.gameArgs?.trim() || undefined,
@@ -854,7 +895,9 @@ function isLoader(value: unknown): value is LoaderType {
 }
 
 function numberOr(value: string | undefined, fallback: number): number {
-  const parsed = Number(value)
+  const trimmed = value?.trim()
+  if (!trimmed) return fallback
+  const parsed = Number(trimmed)
   return Number.isFinite(parsed) ? Math.round(parsed) : fallback
 }
 

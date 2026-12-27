@@ -148,38 +148,23 @@ async function isWorldDirectory(directory: string): Promise<boolean> {
 async function zipContainsWorld(filePath: string): Promise<boolean> {
   const entries = await readZipEntries(filePath).catch(() => [])
   for (const entry of entries) {
-    const name = entry.name.replaceAll('\\', '/').replace(/^\.\//, '')
+    const name = entry.name.replaceAll('\\', '/').replace(/^\.\/+/, '')
     const parts = name.split('/').filter(Boolean)
     const last = parts.at(-1)?.toLowerCase()
     if (last !== 'level.dat') continue
     if (parts.length === 1) return true
-    if (parts.length === 2 && parts[0]!.toLowerCase() !== '__macosx') return true
+    const first = parts[0] ?? ''
+    if (first.startsWith('.') || first.toLowerCase() === '__macosx') continue
+    if (parts.length === 2) return true
   }
   return false
 }
 
 /** Папка сама является миром или содержит папки миров. */
 async function directoryContainsWorld(directory: string): Promise<boolean> {
-  if (await isWorldDirectory(directory)) return true
-
-  const entries = await fs.readdir(directory, { withFileTypes: true }).catch(() => [])
-  // Папку сборки/модпака не считаем контейнером миров.
-  if (
-    entries.some(
-      (entry) =>
-        (entry.isFile() && /\.(jar|zip)$/i.test(entry.name)) ||
-        (entry.isDirectory() && BUILD_FOLDERS.has(entry.name.toLowerCase())),
-    )
-  ) {
-    return false
-  }
-
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue
-    if (entry.name === '__MACOSX' || entry.name.startsWith('.')) continue
-    if (await isWorldDirectory(path.join(directory, entry.name))) return true
-  }
-  return false
+  // То же правило поиска корней, что и при импорте: классификация и импорт
+  // не должны расходиться в том, что считать миром.
+  return (await findWorldRoots(directory, 'World')).length > 0
 }
 
 /** Разделяет перетащенные пути на карты (папки/ZIP с level.dat) и остальное. */
@@ -235,6 +220,17 @@ async function findWorldRoots(directory: string, fallbackName: string): Promise<
   }
 
   const entries = await fs.readdir(directory, { withFileTypes: true }).catch(() => [])
+  // Папку сборки/модпака не считаем контейнером миров (как и при проверке
+  // перетаскивания): иначе импорт принял бы случайный level.dat внутри неё.
+  if (
+    entries.some(
+      (entry) =>
+        (entry.isFile() && /\.(jar|zip)$/i.test(entry.name)) ||
+        (entry.isDirectory() && BUILD_FOLDERS.has(entry.name.toLowerCase())),
+    )
+  ) {
+    return []
+  }
   const roots: WorldRoot[] = []
   for (const entry of entries) {
     if (!entry.isDirectory()) continue
@@ -270,14 +266,29 @@ async function copyWorldInto(
   importedFolders: string[],
 ): Promise<void> {
   const target = await uniqueWorldTarget(savesDirectory, desiredName)
-  await fs.cp(source, target, { recursive: true })
+  try {
+    // force:false/errorOnExist:true — не перезаписываем чужой мир, если имя
+    // успели занять параллельно.
+    await fs.cp(source, target, { recursive: true, force: false, errorOnExist: true })
+  } catch (error) {
+    // Неудачное копирование не должно оставлять половину мира в saves.
+    await fs.rm(target, { recursive: true, force: true }).catch(() => undefined)
+    throw error
+  }
   importedFolders.push(path.basename(target))
+}
+
+type FailedWorld = NonNullable<ImportWorldsResult['failed']>[number]
+
+function describeWorldError(error: unknown): string {
+  return error instanceof Error && error.message ? error.message : String(error)
 }
 
 async function importZipWorld(
   archivePath: string,
   savesDirectory: string,
   importedFolders: string[],
+  failed: FailedWorld[],
 ): Promise<void> {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'elite-world-'))
   try {
@@ -286,9 +297,7 @@ async function importZipWorld(
     } catch (error) {
       throw new AppException(
         'VALIDATION_FAILED',
-        `Не удалось распаковать архив «${path.basename(archivePath)}»: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
+        `Не удалось распаковать архив «${path.basename(archivePath)}»: ${describeWorldError(error)}`,
       )
     }
     const fallbackName = path.basename(archivePath, path.extname(archivePath))
@@ -300,7 +309,14 @@ async function importZipWorld(
       )
     }
     for (const root of roots) {
-      await copyWorldInto(root.source, savesDirectory, root.name, importedFolders)
+      try {
+        await copyWorldInto(root.source, savesDirectory, root.name, importedFolders)
+      } catch (error) {
+        failed.push({
+          path: archivePath,
+          reason: `Не удалось импортировать мир «${root.name}» из «${path.basename(archivePath)}»: ${describeWorldError(error)}`,
+        })
+      }
     }
   } finally {
     await fs.rm(temp, { recursive: true, force: true }).catch(() => undefined)
@@ -324,12 +340,12 @@ export async function importWorlds(
   const savesDirectory = path.join(minecraftDirectory(instanceId), 'saves')
   await fs.mkdir(savesDirectory, { recursive: true })
   const importedFolders: string[] = []
-  const errors: string[] = []
+  const failed: FailedWorld[] = []
 
   for (const target of paths) {
     const stat = await fs.stat(target).catch(() => null)
     if (!stat) {
-      errors.push(`Путь не найден: ${path.basename(target)}`)
+      failed.push({ path: target, reason: `Путь не найден: ${path.basename(target)}` })
       continue
     }
 
@@ -338,31 +354,49 @@ export async function importWorlds(
         const fallbackName = path.basename(target)
         const roots = await findWorldRoots(target, fallbackName)
         if (roots.length === 0) {
-          errors.push(`В папке «${path.basename(target)}» не найден мир (level.dat).`)
+          failed.push({
+            path: target,
+            reason: `В папке «${path.basename(target)}» не найден мир (level.dat).`,
+          })
           continue
         }
         for (const root of roots) {
-          await copyWorldInto(root.source, savesDirectory, root.name, importedFolders)
+          try {
+            await copyWorldInto(root.source, savesDirectory, root.name, importedFolders)
+          } catch (error) {
+            failed.push({
+              path: target,
+              reason: `Не удалось скопировать мир «${root.name}»: ${describeWorldError(error)}`,
+            })
+          }
         }
         continue
       }
 
       if (stat.isFile() && target.toLowerCase().endsWith('.zip')) {
-        await importZipWorld(target, savesDirectory, importedFolders)
+        await importZipWorld(target, savesDirectory, importedFolders, failed)
         continue
       }
 
-      errors.push(`Файл «${path.basename(target)}» не является ZIP-архивом карты.`)
+      failed.push({
+        path: target,
+        reason: `Файл «${path.basename(target)}» не является ZIP-архивом карты.`,
+      })
     } catch (error) {
-      if (error instanceof AppException) errors.push(error.message)
-      else errors.push(`Не удалось добавить «${path.basename(target)}»: ${String(error)}`)
+      failed.push({
+        path: target,
+        reason:
+          error instanceof AppException
+            ? error.message
+            : `Не удалось добавить «${path.basename(target)}»: ${describeWorldError(error)}`,
+      })
     }
   }
 
   if (importedFolders.length === 0) {
     throw new AppException(
       'VALIDATION_FAILED',
-      errors[0] ?? 'Не удалось добавить карту: не найден файл level.dat.',
+      failed[0]?.reason ?? 'Не удалось добавить карту: не найден файл level.dat.',
     )
   }
 
@@ -372,5 +406,5 @@ export async function importWorlds(
     .filter((world) => importedSet.has(world.folder))
     .map((world) => world.name)
 
-  return { imported, worlds }
+  return { imported, worlds, ...(failed.length > 0 ? { failed } : {}) }
 }

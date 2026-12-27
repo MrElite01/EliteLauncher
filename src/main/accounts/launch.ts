@@ -1,4 +1,5 @@
 import type { AccountSummary, LaunchAccount } from '@shared/types/account'
+import { AppException } from '../utils/ipc'
 import { ensureElyAccountToken } from './elyAuth'
 import { getAccount, getActiveAccount, offlineUuid } from './store'
 
@@ -8,7 +9,22 @@ import { getAccount, getActiveAccount, offlineUuid } from './store'
  * только ярлыками, созданными самим лаунчером.
  */
 export async function getLaunchAccount(accountId?: string): Promise<LaunchAccount> {
-  const account = (accountId ? getAccount(accountId) : null) ?? getActiveAccount()
+  let account: AccountSummary | null
+  if (accountId !== undefined) {
+    // Явно переданный (например, из ярлыка) аккаунт не подменяем активным:
+    // если он не найден или id некорректен — сообщаем об ошибке.
+    const normalizedId = typeof accountId === 'string' ? accountId.trim() : ''
+    account = normalizedId ? getAccount(normalizedId) : null
+    if (!account) {
+      throw new AppException(
+        'ACCOUNTS_FAILED',
+        'Аккаунт, указанный для запуска, не найден. Выберите аккаунт в лаунчере или пересоздайте ярлык.',
+      )
+    }
+  } else {
+    account = getActiveAccount()
+  }
+
   if (!account) {
     const name = 'Player'
     return {

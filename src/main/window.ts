@@ -1,13 +1,16 @@
 import { BrowserWindow, app, screen } from 'electron'
 import path from 'node:path'
 import { APP_NAME, DEFAULT_WINDOW, IPC, type AppView } from '@shared/constants'
-import { isGameRunning, isQuitting } from './app-state'
+import { isGameRunning, isQuitting, markQuitting } from './app-state'
 import { getResourcesPath } from './paths'
 import { getWindowState, saveWindowState } from './store/settings'
+import { isTrayAvailable } from './tray'
 import { logger } from './utils/logger'
 
 let mainWindow: BrowserWindow | null = null
 let saveTimer: NodeJS.Timeout | null = null
+/** Страховка от вечно скрытого окна, если renderer так и не прислал ready-to-show. */
+const SHOW_FALLBACK_TIMEOUT_MS = 12_000
 
 export function getMainWindow(): BrowserWindow | null {
   return mainWindow
@@ -43,17 +46,40 @@ export function createMainWindow(): BrowserWindow {
   mainWindow = window
   window.setMenu(null)
 
-  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
-    void window.loadURL(process.env.ELECTRON_RENDERER_URL)
-  } else {
-    void window.loadFile(path.join(__dirname, '../renderer/index.html'))
-  }
-
-  window.once('ready-to-show', () => {
+  let revealed = false
+  let showFallbackTimer: NodeJS.Timeout | null = null
+  const revealWindow = (reason: string): void => {
+    if (revealed || window.isDestroyed()) return
+    revealed = true
+    if (showFallbackTimer) {
+      clearTimeout(showFallbackTimer)
+      showFallbackTimer = null
+    }
     if (state.maximized) window.maximize()
     window.show()
     window.focus()
-  })
+    if (reason !== 'ready-to-show') {
+      logger.warn(`Окно показано без ready-to-show: ${reason}`)
+    }
+  }
+
+  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
+    void window.loadURL(process.env.ELECTRON_RENDERER_URL).catch((error: unknown) => {
+      logger.error('Не удалось загрузить renderer по dev-URL', error)
+      revealWindow('load-error')
+    })
+  } else {
+    void window.loadFile(path.join(__dirname, '../renderer/index.html')).catch((error: unknown) => {
+      logger.error('Не удалось загрузить renderer', error)
+      revealWindow('load-error')
+    })
+  }
+
+  window.once('ready-to-show', () => revealWindow('ready-to-show'))
+
+  // Если renderer упал/не загрузился, ready-to-show может не прийти никогда —
+  // показываем окно, чтобы пользователь не остался без интерфейса.
+  showFallbackTimer = setTimeout(() => revealWindow('timeout'), SHOW_FALLBACK_TIMEOUT_MS)
 
   window.on('maximize', () => {
     notifyMaximized(window, true)
@@ -70,22 +96,40 @@ export function createMainWindow(): BrowserWindow {
 
   /**
    * По ТЗ крестик прячет окно в трей только во время игры.
-   * Без запущенной игры приложение закрывается полностью.
+   * Без запущенной игры или без доступного трея приложение закрывается полностью.
    */
   window.on('close', (event) => {
     persistWindowState(window)
     if (isGameRunning() && !isQuitting()) {
-      event.preventDefault()
-      window.hide()
+      if (isTrayAvailable()) {
+        event.preventDefault()
+        window.hide()
+        return
+      }
+      // Трея нет — прятать окно некуда, поэтому закрываемся как обычно.
+      logger.warn('Трей недоступен: закрываем лаунчер вместо скрытия окна')
+      markQuitting()
+      app.quit()
     }
   })
 
   window.on('closed', () => {
+    if (showFallbackTimer) {
+      clearTimeout(showFallbackTimer)
+      showFallbackTimer = null
+    }
     mainWindow = null
   })
 
-  window.webContents.on('did-fail-load', (_event, code, description) => {
-    logger.error(`Не удалось загрузить renderer: ${code} ${description}`)
+  window.webContents.on('did-fail-load', (_event, code, description, validatedUrl, isMainFrame) => {
+    if (!isMainFrame || code === -3) return
+    logger.error(`Не удалось загрузить renderer: ${code} ${description}`, validatedUrl)
+    revealWindow(`did-fail-load ${code}`)
+  })
+
+  window.webContents.on('render-process-gone', (_event, details) => {
+    logger.error('Процесс renderer завершился аварийно', details)
+    revealWindow(`render-process-gone ${details.reason}`)
   })
 
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))

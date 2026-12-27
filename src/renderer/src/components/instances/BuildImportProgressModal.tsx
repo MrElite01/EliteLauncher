@@ -4,11 +4,13 @@ import { describeError } from '../../lib/errors'
 import { LOADER_LABELS } from '../../lib/loaders'
 import { cn } from '../../lib/utils'
 import { useBuildProgressStore, type BuildJob } from '../../store/buildProgress'
+import { useInstancesStore } from '../../store/instances'
 import { notify } from '../../store/notifications'
 import { Button } from '../ui/Button'
 import { Modal } from '../ui/Modal'
 import { ProgressBar } from '../ui/ProgressBar'
 import { PauseGlyph, PlayGlyph } from './DownloadGlyphs'
+import { InstanceIcon } from './InstanceIcon'
 
 /** Одно окно прогресса для одной или сразу нескольких устанавливаемых сборок. */
 export function BuildImportProgressModal() {
@@ -23,7 +25,6 @@ export function BuildImportProgressModal() {
     <Modal
       open
       title={t('builds.progressTitle')}
-      description={t('builds.progressDesc', { count: jobs.length })}
       onClose={dismiss}
       width="max-w-lg"
       footer={
@@ -33,13 +34,10 @@ export function BuildImportProgressModal() {
         </Button>
       }
     >
-      <div className="space-y-2.5">
-        <div className="max-h-[52vh] space-y-2 overflow-y-auto pr-1">
-          {jobs.map((job) => (
-            <BuildJobRow key={job.taskId} job={job} />
-          ))}
-        </div>
-        <p className="text-[10px] leading-relaxed text-subtle">{t('builds.progressHint')}</p>
+      <div className="max-h-[64vh] space-y-1 overflow-y-auto pr-1">
+        {jobs.map((job) => (
+          <BuildJobRow key={job.taskId} job={job} />
+        ))}
       </div>
     </Modal>
   )
@@ -50,6 +48,9 @@ function BuildJobRow({ job }: { job: BuildJob }) {
   const pause = useBuildProgressStore((state) => state.pause)
   const resume = useBuildProgressStore((state) => state.resume)
   const cancel = useBuildProgressStore((state) => state.cancel)
+  const iconKey = useInstancesStore(
+    (state) => state.instances.find((instance) => instance.id === job.instanceId)?.iconKey,
+  )
   const percent = Math.min(100, Math.max(0, Math.round(job.percent)))
   const active = job.status === 'active'
   const pending = job.status === 'queued' || active
@@ -79,7 +80,7 @@ function BuildJobRow({ job }: { job: BuildJob }) {
       data-build-progress={job.taskId}
       data-paused={job.paused ? 'true' : 'false'}
       className={cn(
-        'rounded border px-3 py-2.5 transition-colors',
+        'rounded border px-2 py-1.5 transition-colors',
         failed
           ? 'border-danger/35 bg-danger/10'
           : done
@@ -89,28 +90,48 @@ function BuildJobRow({ job }: { job: BuildJob }) {
               : 'border-border bg-card',
       )}
     >
-      <div className="flex items-start gap-2.5">
+      <div className="flex items-center gap-2">
+        <InstanceIcon iconKey={iconKey} size={22} className="self-center" />
+
         <div className="min-w-0 flex-1">
-          <p className="truncate text-[12px] font-semibold text-fg" title={job.instanceName}>
-            {job.instanceName}
-          </p>
-          <p className="mt-0.5 truncate text-[10px] text-muted">
-            Minecraft {job.mcVersion} · {t(LOADER_LABELS[job.loader])}
-          </p>
-          {job.buildName && (
-            <p className="mt-0.5 truncate text-[9px] text-subtle" title={job.buildName}>
-              {t('builds.progressBuild', { name: job.buildName })}
+          <div className="flex min-w-0 items-baseline gap-1.5">
+            <p
+              className="min-w-0 truncate text-[11px] font-semibold leading-tight text-fg"
+              title={job.instanceName}
+            >
+              {job.instanceName}
             </p>
+            <p className="shrink-0 text-[9px] leading-tight text-muted">
+              Minecraft {job.mcVersion} · {t(LOADER_LABELS[job.loader])}
+            </p>
+          </div>
+          {(job.buildName || active) && (
+            <div className="mt-0.5 flex min-w-0 items-baseline gap-1.5 text-[9px] leading-tight">
+              {job.buildName && (
+                <span
+                  className="min-w-0 max-w-[55%] shrink truncate text-subtle"
+                  title={t('builds.progressBuild', { name: job.buildName })}
+                >
+                  {t('builds.progressBuild', { name: job.buildName })}
+                </span>
+              )}
+              {active && (
+                <span className="min-w-0 flex-1 truncate text-muted" title={job.detail}>
+                  {stageLabel}
+                  {job.detail ? ` · ${job.detail}` : ''}
+                </span>
+              )}
+            </div>
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5 pt-0.5 text-[10px] font-medium">
+        <div className="flex shrink-0 items-center gap-1 text-[10px] font-medium">
           {job.status === 'queued' && (
             <>
               {job.paused ? (
                 <PauseGlyph className="text-control" />
               ) : (
-                <Clock3 size={12} className="text-subtle" />
+                <Clock3 size={11} className="text-subtle" />
               )}
               <span className="text-subtle">
                 {job.paused ? t('panel.downloadPaused') : t('builds.progressQueued')}
@@ -122,20 +143,20 @@ function BuildJobRow({ job }: { job: BuildJob }) {
               {job.paused ? (
                 <PauseGlyph className="text-control" />
               ) : (
-                <Loader2 size={12} className="animate-spin text-control" />
+                <Loader2 size={11} className="animate-spin text-control" />
               )}
               <span className="tabular-nums text-fg">{percent}%</span>
             </>
           )}
           {done && (
             <>
-              <CheckCircle2 size={13} className="text-success" />
+              <CheckCircle2 size={12} className="text-success" />
               <span className="text-success">{t('builds.progressDone')}</span>
             </>
           )}
           {failed && (
             <>
-              <AlertTriangle size={13} className="text-danger" />
+              <AlertTriangle size={12} className="text-danger" />
               <span className="text-danger">{t('builds.progressFailed')}</span>
             </>
           )}
@@ -170,25 +191,15 @@ function BuildJobRow({ job }: { job: BuildJob }) {
       </div>
 
       {active && (
-        <div className="mt-2 space-y-1">
-          <ProgressBar
-            value={job.percent}
-            className={cn('h-2', job.paused && 'opacity-70')}
-            barClassName="transition-[width] duration-150 ease-out"
-          />
-          <div className="flex items-baseline justify-between gap-2 text-[10px]">
-            <span className="min-w-0 truncate text-muted">{stageLabel}</span>
-            {job.detail && (
-              <span className="min-w-0 flex-1 truncate text-right text-subtle" title={job.detail}>
-                {job.detail}
-              </span>
-            )}
-          </div>
-        </div>
+        <ProgressBar
+          value={job.percent}
+          className={cn('mt-1 h-1', job.paused && 'opacity-70')}
+          barClassName="transition-[width] duration-150 ease-out"
+        />
       )}
 
       {failed && job.error && (
-        <p className="mt-1.5 text-[10px] leading-relaxed text-danger">{job.error}</p>
+        <p className="mt-1 text-[10px] leading-relaxed text-danger">{job.error}</p>
       )}
     </div>
   )

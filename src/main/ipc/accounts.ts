@@ -24,13 +24,16 @@ export function registerAccountsHandlers(): void {
     IPC.accounts.addOffline,
     (_event, ...args) => {
       const raw = args[1]
-      const value =
-        raw && typeof raw === 'object' && !Array.isArray(raw)
-          ? (raw as { withElySkin?: unknown }).withElySkin
-          : undefined
-      return addOfflineAccount(stringArg(args[0], 'ник'), {
-        withElySkin: typeof value === 'boolean' ? value : undefined,
-      })
+      let useElySkin: boolean | undefined
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const options = raw as { useElySkin?: unknown; withElySkin?: unknown }
+        if (typeof options.useElySkin === 'boolean') useElySkin = options.useElySkin
+        else if (typeof options.withElySkin === 'boolean') useElySkin = options.withElySkin
+      }
+      return addOfflineAccount(
+        stringArg(args[0], 'ник'),
+        useElySkin === undefined ? {} : { useElySkin },
+      )
     },
     'ACCOUNTS_FAILED',
   )
@@ -45,7 +48,7 @@ export function registerAccountsHandlers(): void {
       const input = raw as Record<string, unknown>
       return loginElyAccount(
         stringArg(input.username, 'логин Ely.by'),
-        stringArg(input.password, 'пароль Ely.by'),
+        passwordArg(input.password, 'пароль Ely.by'),
         typeof input.otp === 'string' && input.otp.trim() ? input.otp.trim() : undefined,
       )
     },
@@ -145,4 +148,12 @@ function stringArg(value: unknown, label: string): string {
     throw new AppException('VALIDATION_FAILED', `Некорректный ${label}.`)
   }
   return value.trim()
+}
+
+/** Пароль не обрезаем: пробелы по краям могут быть его частью. */
+function passwordArg(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new AppException('VALIDATION_FAILED', `Некорректный ${label}.`)
+  }
+  return value
 }

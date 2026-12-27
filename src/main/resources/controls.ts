@@ -168,6 +168,17 @@ export function hasResourceControl(rawInstanceId: unknown, rawProjectId: unknown
   return Boolean(findControl(rawInstanceId, rawProjectId))
 }
 
+/** Есть ли у версии активные (не отменённые) фоновые загрузки ресурсов. */
+export function hasActiveResourceDownloads(rawInstanceId: string): boolean {
+  const instanceId = rawInstanceId.trim()
+  if (!instanceId) return false
+  const prefix = `${instanceId}\u0000`
+  for (const [key, control] of controls) {
+    if (key.startsWith(prefix) && !control.cancelled) return true
+  }
+  return false
+}
+
 function findControl(
   rawInstanceId: unknown,
   rawProjectId: unknown,

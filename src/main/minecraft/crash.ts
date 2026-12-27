@@ -75,6 +75,36 @@ const PATTERNS: CrashPattern[] = [
   },
 ]
 
+const MAX_SOURCE_TAIL_BYTES = 512 * 1024
+const MAX_SOURCE_HEAD_BYTES = 64 * 1024
+
+/**
+ * Читает ограниченный кусок файла: начало (маркеры старта) и хвост
+ * (свежая ошибка/стек). Гигантские latest.log больше не грузятся целиком.
+ */
+async function readBoundedSource(target: string): Promise<string> {
+  let handle: fs.FileHandle | null = null
+  try {
+    handle = await fs.open(target, 'r')
+    const stat = await handle.stat()
+    if (!stat.isFile() || stat.size === 0) return ''
+    if (stat.size <= MAX_SOURCE_HEAD_BYTES + MAX_SOURCE_TAIL_BYTES) {
+      return await handle.readFile({ encoding: 'utf8' })
+    }
+    const head = Buffer.alloc(MAX_SOURCE_HEAD_BYTES)
+    const headRead = await handle.read(head, 0, head.length, 0)
+    const tail = Buffer.alloc(MAX_SOURCE_TAIL_BYTES)
+    const tailRead = await handle.read(tail, 0, tail.length, stat.size - MAX_SOURCE_TAIL_BYTES)
+    return `${head.subarray(0, headRead.bytesRead).toString('utf8')}\n[……]\n${tail
+      .subarray(0, tailRead.bytesRead)
+      .toString('utf8')}`
+  } catch {
+    return ''
+  } finally {
+    await handle?.close().catch(() => undefined)
+  }
+}
+
 /**
  * Ищет понятную причину падения в логе текущего запуска, latest.log
  * и свежем crash-report. Старые логи не используются.
@@ -97,7 +127,7 @@ export async function analyzeGameCrash(
   let text = ''
   let logPath: string | undefined
   for (const source of sources) {
-    const content = await fs.readFile(source, 'utf8').catch(() => '')
+    const content = await readBoundedSource(source)
     if (content) {
       text += `\n${content}`
       logPath ??= source

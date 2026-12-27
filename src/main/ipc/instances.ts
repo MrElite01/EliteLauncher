@@ -67,6 +67,11 @@ import { getLoaderSupport, listLoaderVersions } from '../instances/loaders'
 import { listMinecraftVersions } from '../minecraft/versions'
 import { archiveDeletedInstance } from '../store/stats'
 import { createInstanceShortcut } from '../instances/shortcut'
+import { hasActiveResourceDownloads } from '../resources/controls'
+import { logger } from '../utils/logger'
+
+/** Версии, удаление которых уже выполняется: защищает от повторного запроса. */
+const deletingIds = new Set<string>()
 
 /**
  * Инстансы живут на диске: instances/<id>/instance.cfg + .minecraft.
@@ -110,15 +115,27 @@ export function registerInstancesHandlers(): void {
     IPC.instances.delete,
     async (_event, ...args) => {
       const id = stringArg(args[0])
-      if (isInstanceInUse(id)) {
-        throw new AppException(
-          'INSTANCES_FAILED',
-          'Сначала остановите игру или дождитесь окончания установки.',
-        )
+      if (deletingIds.has(id)) {
+        throw new AppException('INSTANCES_FAILED', 'Удаление этой версии уже выполняется.')
       }
-      const instance = await readInstanceById(id)
-      await removeInstance(id)
-      if (instance) archiveDeletedInstance(instance)
+      assertInstanceDeletable(id)
+      deletingIds.add(id)
+      try {
+        const instance = await readInstanceById(id)
+        // Повторная проверка сужает окно гонки: пока читали конфиг, могли
+        // стартовать игру или загрузку ресурсов.
+        assertInstanceDeletable(id)
+        await removeInstance(id)
+        if (instance) {
+          try {
+            archiveDeletedInstance(instance)
+          } catch (error) {
+            logger.warn('Не удалось сохранить статистику удалённой версии', error)
+          }
+        }
+      } finally {
+        deletingIds.delete(id)
+      }
     },
     'INSTANCES_FAILED',
   )
@@ -527,6 +544,22 @@ function stringArg(value: unknown): string {
     throw new AppException('VALIDATION_FAILED', 'Некорректный идентификатор версии.')
   }
   return value.trim()
+}
+
+/** Не даёт удалить версию, которая используется игрой, установкой или загрузкой ресурсов. */
+function assertInstanceDeletable(id: string): void {
+  if (isInstanceInUse(id)) {
+    throw new AppException(
+      'INSTANCES_FAILED',
+      'Сначала остановите игру или дождитесь окончания установки.',
+    )
+  }
+  if (hasActiveResourceDownloads(id)) {
+    throw new AppException(
+      'INSTANCES_FAILED',
+      'Сначала дождитесь окончания активных загрузок ресурсов для этой версии или отмените их.',
+    )
+  }
 }
 
 /** Сообщает открытому окну, что список серверных горячих клавиш изменился. */

@@ -1,6 +1,6 @@
 import { Menu, Tray, app, nativeImage } from 'electron'
 import path from 'node:path'
-import { APP_NAME } from '@shared/constants'
+import { APP_NAME, type Language } from '@shared/constants'
 import { markQuitting } from './app-state'
 import { getResourcesPath } from './paths'
 import { getSettings } from './store/settings'
@@ -16,7 +16,10 @@ let tray: Tray | null = null
  */
 const TRAY_GUID = 'd3b07384-d9a8-4b3a-9f2a-3f5c7e8b1a2c'
 
-const LABELS = {
+const LABELS: Record<
+  Language,
+  { open: string; instances: string; launch: string; settings: string; quit: string }
+> = {
   ru: {
     open: 'Открыть EliteLauncher',
     instances: 'Мои версии',
@@ -31,7 +34,63 @@ const LABELS = {
     settings: 'Settings',
     quit: 'Quit',
   },
-} as const
+  de: {
+    open: 'EliteLauncher öffnen',
+    instances: 'Meine Instanzen',
+    launch: 'Spielen',
+    settings: 'Einstellungen',
+    quit: 'Beenden',
+  },
+  fr: {
+    open: 'Ouvrir EliteLauncher',
+    instances: 'Mes instances',
+    launch: 'Jouer',
+    settings: 'Paramètres',
+    quit: 'Quitter',
+  },
+  es: {
+    open: 'Abrir EliteLauncher',
+    instances: 'Mis instancias',
+    launch: 'Jugar',
+    settings: 'Ajustes',
+    quit: 'Salir',
+  },
+  it: {
+    open: 'Apri EliteLauncher',
+    instances: 'Le mie istanze',
+    launch: 'Gioca',
+    settings: 'Impostazioni',
+    quit: 'Esci',
+  },
+  pt: {
+    open: 'Abrir EliteLauncher',
+    instances: 'Minhas instâncias',
+    launch: 'Jogar',
+    settings: 'Configurações',
+    quit: 'Sair',
+  },
+  pl: {
+    open: 'Otwórz EliteLauncher',
+    instances: 'Moje instancje',
+    launch: 'Graj',
+    settings: 'Ustawienia',
+    quit: 'Zakończ',
+  },
+  tr: {
+    open: "EliteLauncher'ı Aç",
+    instances: 'Örneklerim',
+    launch: 'Oyna',
+    settings: 'Ayarlar',
+    quit: 'Çıkış',
+  },
+  zh: {
+    open: '打开 EliteLauncher',
+    instances: '我的实例',
+    launch: '开始游戏',
+    settings: '设置',
+    quit: '退出',
+  },
+}
 
 export function createTray(): void {
   if (tray && !tray.isDestroyed()) return
@@ -48,8 +107,14 @@ export function createTray(): void {
     tray.on('click', toggleMainWindow)
     tray.on('double-click', showMainWindow)
   } catch (error) {
+    tray = null
     logger.error('Не удалось создать иконку в трее', error)
   }
+}
+
+/** Доступна ли иконка в трее: без неё прятать окно некуда. */
+export function isTrayAvailable(): boolean {
+  return Boolean(tray && !tray.isDestroyed())
 }
 
 export function refreshTrayMenu(): void {

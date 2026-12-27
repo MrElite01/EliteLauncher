@@ -8,6 +8,8 @@ import type { DownloadMirror } from './minecraft'
 export interface AppSettings {
   theme: ThemeMode
   language: Language
+  /** Менять язык Minecraft вместе с языком лаунчера. Если выключено — английский. */
+  syncMinecraftLanguage: boolean
   /** Абсолютный путь. Пустая строка означает «использовать путь по умолчанию». */
   instancesDirectory: string
   /** Значок, который получают новые версии при добавлении. */
@@ -89,6 +91,7 @@ export const CARD_SIZES = ['small', 'medium', 'large'] as const
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'minecraft',
   language: 'ru',
+  syncMinecraftLanguage: true,
   instancesDirectory: '',
   defaultInstanceIcon: 'tex.block.grass_block_side',
   randomDefaultIcon: false,

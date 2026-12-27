@@ -1,6 +1,7 @@
 import { BrowserWindow } from 'electron'
 import { IPC } from '@shared/constants'
 import { getSettings } from '../store/settings'
+import { isTrayAvailable } from '../tray'
 import { AppException, registerHandler } from '../utils/ipc'
 
 function getWindow(event: Electron.IpcMainInvokeEvent): BrowserWindow {
@@ -16,9 +17,9 @@ export function registerWindowHandlers(): void {
     IPC.window.minimize,
     (event) => {
       const window = getWindow(event)
-      // Если включено «Сворачивать в трей», кнопка сворачивания прячет окно,
-      // а не оставляет его на панели задач.
-      if (getSettings().minimizeToTray) {
+      // Если включено «Сворачивать в трей» и трей действительно создан,
+      // кнопка сворачивания прячет окно, а не оставляет его на панели задач.
+      if (getSettings().minimizeToTray && isTrayAvailable()) {
         window.hide()
         return
       }

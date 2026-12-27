@@ -7,6 +7,7 @@ import {
   DEFAULT_WINDOW,
   LANGUAGES,
   THEME_MODES,
+  normalizeLanguage,
   type Language,
   type ThemeMode,
 } from '@shared/constants'
@@ -27,20 +28,16 @@ import {
   type SettingsPatch,
   type WindowState,
 } from '@shared/types/settings'
+import { CUSTOM_ICON_PREFIX } from '@shared/types/icon'
 import { HOTKEY_ACTIONS, normalizeHotkeyBindings } from '@shared/hotkeys'
 import { DOWNLOAD_MIRRORS, type DownloadMirror } from '@shared/types/minecraft'
 import { getDefaultInstancesDirectory } from '../paths'
+import { AppException } from '../utils/ipc'
 import { logger } from '../utils/logger'
 
 interface StoreSchema {
   settings: AppSettings
   window: WindowState
-}
-
-type LegacySettings = Partial<AppSettings> & {
-  accent?: string
-  closeToTray?: boolean
-  gameDirectory?: string
 }
 
 let store: Store<StoreSchema> | null = null
@@ -54,10 +51,17 @@ function getStore(): Store<StoreSchema> {
 
   migrateLegacyConfig()
 
+  // Язык из установщика или системы применяем только при первом запуске:
+  // существующий config.json всегда сохраняет выбор игрока.
+  const configPath = path.join(app.getPath('userData'), 'config.json')
+  const firstRunSettings: AppSettings = fs.existsSync(configPath)
+    ? DEFAULT_SETTINGS
+    : { ...DEFAULT_SETTINGS, language: resolveInitialLanguage() }
+
   const options = {
     name: 'config',
     defaults: {
-      settings: DEFAULT_SETTINGS,
+      settings: firstRunSettings,
       window: {
         width: DEFAULT_WINDOW.width,
         height: DEFAULT_WINDOW.height,
@@ -103,6 +107,50 @@ function migrateLegacyConfig(): void {
 }
 
 /**
+ * Язык, выбранный в установщике: resources/installer-language.nsh записывает его код
+ * в resources/installer-language.txt рядом с установленным приложением.
+ */
+function installerLanguage(): Language | null {
+  try {
+    const marker = fs.readFileSync(
+      path.join(process.resourcesPath, 'installer-language.txt'),
+      'utf8',
+    )
+    return normalizeLanguage(marker)
+  } catch {
+    return null
+  }
+}
+
+/** Язык системы: сначала текущая локаль, затем предпочитаемые языки Windows. */
+function systemLanguage(): Language | null {
+  try {
+    const locale = normalizeLanguage(app.getLocale())
+    if (locale) return locale
+  } catch {
+    // До события ready локаль может быть недоступна.
+  }
+  try {
+    for (const language of app.getPreferredSystemLanguages()) {
+      const normalized = normalizeLanguage(language)
+      if (normalized) return normalized
+    }
+  } catch {
+    // Метод доступен не во всех версиях Electron.
+  }
+  return null
+}
+
+/** Язык первого запуска: установщик → система → значение по умолчанию. */
+function resolveInitialLanguage(): Language {
+  if (app.isPackaged) {
+    const installer = installerLanguage()
+    if (installer) return installer
+  }
+  return systemLanguage() ?? DEFAULT_SETTINGS.language
+}
+
+/**
  * Валидируем патч настроек до записи. Это защищает от повреждённого IPC-сообщения
  * и от случайной записи лишних полей в конфиг.
  */
@@ -110,8 +158,9 @@ const settingsPatchSchema = z
   .object({
     theme: z.enum(THEME_MODES),
     language: z.enum(LANGUAGES),
-    instancesDirectory: z.string().min(1).max(4096),
-    defaultInstanceIcon: z.string().min(1).max(64),
+    syncMinecraftLanguage: z.boolean(),
+    instancesDirectory: z.string().trim().min(1).max(4096),
+    defaultInstanceIcon: z.string().trim().min(1).max(64),
     randomDefaultIcon: z.boolean(),
     minimizeToTray: z.boolean(),
     launchAtLogin: z.boolean(),
@@ -165,142 +214,162 @@ const settingsPatchSchema = z
   .partial()
   .strict()
 
+/** Значок по умолчанию: если пользовательский файл удалён, сбрасываем на встроенный. */
+function normalizeDefaultInstanceIcon(raw: unknown): string {
+  const value = typeof raw === 'string' ? raw.trim().slice(0, 64) : ''
+  if (!value) return DEFAULT_SETTINGS.defaultInstanceIcon
+  if (!value.startsWith(CUSTOM_ICON_PREFIX)) return value
+  const id = value.slice(CUSTOM_ICON_PREFIX.length)
+  if (!/^[a-z0-9]{4,40}$/.test(id)) return DEFAULT_SETTINGS.defaultInstanceIcon
+  try {
+    const directory = path.join(app.getPath('userData'), 'custom-icons')
+    return fs.existsSync(path.join(directory, `${id}.png`))
+      ? value
+      : DEFAULT_SETTINGS.defaultInstanceIcon
+  } catch {
+    return value
+  }
+}
+
 export function getSettings(): AppSettings {
-  const stored = (getStore().get('settings') ?? {}) as LegacySettings
-  const merged = { ...DEFAULT_SETTINGS, ...stored }
+  const stored = asRecord(getStore().get('settings'))
 
   const legacyDirectory = typeof stored.gameDirectory === 'string' ? stored.gameDirectory : ''
   const legacyIsAuroraDefault = legacyDirectory.toLowerCase().includes('aurora launcher')
+  const storedDirectory =
+    typeof stored.instancesDirectory === 'string' ? stored.instancesDirectory.trim() : ''
   const instancesDirectory =
-    merged.instancesDirectory?.trim() ||
+    storedDirectory ||
     (!legacyIsAuroraDefault ? legacyDirectory.trim() : '') ||
     getDefaultInstancesDirectory()
 
-  const minMemoryMb = clamp(merged.minMemoryMb, 512, 65536)
-  const maxMemoryMb = clamp(merged.maxMemoryMb, minMemoryMb, 65536)
-  const groups = normalizeGroups(merged.groups)
+  const minMemoryMb = finiteIntOr(stored.minMemoryMb, DEFAULT_SETTINGS.minMemoryMb, 512, 65536)
+  const maxMemoryMb = Math.max(
+    minMemoryMb,
+    finiteIntOr(stored.maxMemoryMb, DEFAULT_SETTINGS.maxMemoryMb, 512, 65536),
+  )
+  const groups = normalizeGroups(stored.groups)
 
   return {
-    theme: normalizeTheme(merged.theme),
-    language: isLanguage(merged.language) ? merged.language : DEFAULT_SETTINGS.language,
+    theme: normalizeTheme(stored.theme),
+    language: isLanguage(stored.language) ? stored.language : DEFAULT_SETTINGS.language,
+    syncMinecraftLanguage: boolOr(
+      stored.syncMinecraftLanguage,
+      DEFAULT_SETTINGS.syncMinecraftLanguage,
+    ),
     instancesDirectory,
-    defaultInstanceIcon:
-      typeof merged.defaultInstanceIcon === 'string' && merged.defaultInstanceIcon.trim()
-        ? merged.defaultInstanceIcon.trim().slice(0, 64)
-        : DEFAULT_SETTINGS.defaultInstanceIcon,
-    randomDefaultIcon:
-      typeof merged.randomDefaultIcon === 'boolean'
-        ? merged.randomDefaultIcon
-        : DEFAULT_SETTINGS.randomDefaultIcon,
-    minimizeToTray:
-      typeof merged.minimizeToTray === 'boolean'
-        ? merged.minimizeToTray
-        : DEFAULT_SETTINGS.minimizeToTray,
-    launchAtLogin:
-      typeof merged.launchAtLogin === 'boolean'
-        ? merged.launchAtLogin
-        : DEFAULT_SETTINGS.launchAtLogin,
-    launchAfterInstall:
-      typeof merged.launchAfterInstall === 'boolean'
-        ? merged.launchAfterInstall
-        : DEFAULT_SETTINGS.launchAfterInstall,
-    javaPath: typeof merged.javaPath === 'string' ? merged.javaPath : '',
+    defaultInstanceIcon: normalizeDefaultInstanceIcon(stored.defaultInstanceIcon),
+    randomDefaultIcon: boolOr(stored.randomDefaultIcon, DEFAULT_SETTINGS.randomDefaultIcon),
+    minimizeToTray: boolOr(stored.minimizeToTray, DEFAULT_SETTINGS.minimizeToTray),
+    launchAtLogin: boolOr(stored.launchAtLogin, DEFAULT_SETTINGS.launchAtLogin),
+    launchAfterInstall: boolOr(stored.launchAfterInstall, DEFAULT_SETTINGS.launchAfterInstall),
+    javaPath: typeof stored.javaPath === 'string' ? stored.javaPath : '',
     minMemoryMb,
     maxMemoryMb,
-    jvmArgs: typeof merged.jvmArgs === 'string' ? merged.jvmArgs : '',
-    downloadMirror: isMirror(merged.downloadMirror)
-      ? merged.downloadMirror
+    jvmArgs: typeof stored.jvmArgs === 'string' ? stored.jvmArgs : '',
+    downloadMirror: isMirror(stored.downloadMirror)
+      ? stored.downloadMirror
       : DEFAULT_SETTINGS.downloadMirror,
     curseForgeApiKey:
-      typeof merged.curseForgeApiKey === 'string'
-        ? merged.curseForgeApiKey.trim().slice(0, 512)
+      typeof stored.curseForgeApiKey === 'string'
+        ? stored.curseForgeApiKey.trim().slice(0, 512)
         : DEFAULT_SETTINGS.curseForgeApiKey,
     instancesFilter:
-      merged.instancesFilter === 'modpack'
+      stored.instancesFilter === 'modpack'
         ? 'all'
-        : isFilter(merged.instancesFilter)
-          ? merged.instancesFilter
+        : isFilter(stored.instancesFilter)
+          ? stored.instancesFilter
           : DEFAULT_SETTINGS.instancesFilter,
-    instancesSort: isSort(merged.instancesSort)
-      ? merged.instancesSort
+    instancesSort: isSort(stored.instancesSort)
+      ? stored.instancesSort
       : DEFAULT_SETTINGS.instancesSort,
     groups,
     ungroupedOrder:
-      typeof merged.ungroupedOrder === 'number' && Number.isFinite(merged.ungroupedOrder)
-        ? Math.max(0, Math.round(merged.ungroupedOrder))
+      typeof stored.ungroupedOrder === 'number' && Number.isFinite(stored.ungroupedOrder)
+        ? Math.max(0, Math.round(stored.ungroupedOrder))
         : groups.length,
-    showLoaderOnCards:
-      typeof merged.showLoaderOnCards === 'boolean'
-        ? merged.showLoaderOnCards
-        : DEFAULT_SETTINGS.showLoaderOnCards,
-    alwaysCreateOfflineWithElySkin:
-      typeof merged.alwaysCreateOfflineWithElySkin === 'boolean'
-        ? merged.alwaysCreateOfflineWithElySkin
-        : DEFAULT_SETTINGS.alwaysCreateOfflineWithElySkin,
-    showGameLogsButton:
-      typeof merged.showGameLogsButton === 'boolean'
-        ? merged.showGameLogsButton
-        : DEFAULT_SETTINGS.showGameLogsButton,
+    showLoaderOnCards: boolOr(stored.showLoaderOnCards, DEFAULT_SETTINGS.showLoaderOnCards),
+    alwaysCreateOfflineWithElySkin: boolOr(
+      stored.alwaysCreateOfflineWithElySkin,
+      DEFAULT_SETTINGS.alwaysCreateOfflineWithElySkin,
+    ),
+    showGameLogsButton: boolOr(stored.showGameLogsButton, DEFAULT_SETTINGS.showGameLogsButton),
     skinImportScope:
-      merged.skinImportScope === 'account' || merged.skinImportScope === 'all'
-        ? merged.skinImportScope
+      stored.skinImportScope === 'account' || stored.skinImportScope === 'all'
+        ? stored.skinImportScope
         : DEFAULT_SETTINGS.skinImportScope,
-    cardSize: isCardSize(merged.cardSize) ? merged.cardSize : DEFAULT_SETTINGS.cardSize,
-    squareIcons:
-      typeof merged.squareIcons === 'boolean' ? merged.squareIcons : DEFAULT_SETTINGS.squareIcons,
-    autoDownloadJava:
-      typeof merged.autoDownloadJava === 'boolean'
-        ? merged.autoDownloadJava
-        : DEFAULT_SETTINGS.autoDownloadJava,
-    defaultFullscreen:
-      typeof merged.defaultFullscreen === 'boolean'
-        ? merged.defaultFullscreen
-        : DEFAULT_SETTINGS.defaultFullscreen,
-    defaultGameWidth: clamp(
-      typeof merged.defaultGameWidth === 'number' && Number.isFinite(merged.defaultGameWidth)
-        ? merged.defaultGameWidth
-        : DEFAULT_SETTINGS.defaultGameWidth,
+    cardSize: isCardSize(stored.cardSize) ? stored.cardSize : DEFAULT_SETTINGS.cardSize,
+    squareIcons: boolOr(stored.squareIcons, DEFAULT_SETTINGS.squareIcons),
+    autoDownloadJava: boolOr(stored.autoDownloadJava, DEFAULT_SETTINGS.autoDownloadJava),
+    defaultFullscreen: boolOr(stored.defaultFullscreen, DEFAULT_SETTINGS.defaultFullscreen),
+    defaultGameWidth: finiteIntOr(
+      stored.defaultGameWidth,
+      DEFAULT_SETTINGS.defaultGameWidth,
       320,
       7680,
     ),
-    defaultGameHeight: clamp(
-      typeof merged.defaultGameHeight === 'number' && Number.isFinite(merged.defaultGameHeight)
-        ? merged.defaultGameHeight
-        : DEFAULT_SETTINGS.defaultGameHeight,
+    defaultGameHeight: finiteIntOr(
+      stored.defaultGameHeight,
+      DEFAULT_SETTINGS.defaultGameHeight,
       240,
       4320,
     ),
-    defaultHideLauncher:
-      typeof merged.defaultHideLauncher === 'boolean'
-        ? merged.defaultHideLauncher
-        : DEFAULT_SETTINGS.defaultHideLauncher,
-    defaultCloseOnExit:
-      typeof merged.defaultCloseOnExit === 'boolean'
-        ? merged.defaultCloseOnExit
-        : DEFAULT_SETTINGS.defaultCloseOnExit,
-    downloadConcurrency: clamp(
-      typeof merged.downloadConcurrency === 'number' && Number.isFinite(merged.downloadConcurrency)
-        ? merged.downloadConcurrency
-        : DEFAULT_SETTINGS.downloadConcurrency,
+    defaultHideLauncher: boolOr(stored.defaultHideLauncher, DEFAULT_SETTINGS.defaultHideLauncher),
+    defaultCloseOnExit: boolOr(stored.defaultCloseOnExit, DEFAULT_SETTINGS.defaultCloseOnExit),
+    downloadConcurrency: finiteIntOr(
+      stored.downloadConcurrency,
+      DEFAULT_SETTINGS.downloadConcurrency,
       MIN_DOWNLOAD_CONCURRENCY,
       MAX_DOWNLOAD_CONCURRENCY,
     ),
-    hotkeys: normalizeHotkeyBindings(merged.hotkeys),
+    hotkeys: normalizeHotkeyBindings(stored.hotkeys),
   }
 }
 
 export function updateSettings(patch: unknown): AppSettings {
-  const parsed = settingsPatchSchema.parse(patch) as SettingsPatch
+  const result = settingsPatchSchema.safeParse(patch)
+  if (!result.success) {
+    throw new AppException('VALIDATION_FAILED', 'Некорректные настройки.', result.error.message)
+  }
+
+  const parsed = result.data as SettingsPatch
   const current = getSettings()
   const next: AppSettings = {
     ...current,
     ...parsed,
-    instancesDirectory: parsed.instancesDirectory?.trim() || current.instancesDirectory,
+    instancesDirectory: parsed.instancesDirectory ?? current.instancesDirectory,
     javaPath: parsed.javaPath?.trim() ?? current.javaPath,
     jvmArgs: parsed.jvmArgs?.trim() ?? current.jvmArgs,
   }
-  next.minMemoryMb = clamp(next.minMemoryMb, 512, next.maxMemoryMb)
-  next.maxMemoryMb = clamp(next.maxMemoryMb, next.minMemoryMb, 65536)
+
+  const hasMin = parsed.minMemoryMb !== undefined
+  const hasMax = parsed.maxMemoryMb !== undefined
+  const minMemoryMb = finiteIntOr(
+    hasMin ? parsed.minMemoryMb : current.minMemoryMb,
+    current.minMemoryMb,
+    512,
+    65536,
+  )
+  let maxMemoryMb = finiteIntOr(
+    hasMax ? parsed.maxMemoryMb : current.maxMemoryMb,
+    current.maxMemoryMb,
+    512,
+    65536,
+  )
+  let normalizedMin = minMemoryMb
+  if (normalizedMin > maxMemoryMb) {
+    if (hasMin && hasMax) {
+      throw new AppException(
+        'VALIDATION_FAILED',
+        'Минимальный объём памяти не может превышать максимальный.',
+      )
+    }
+    // Не понижаем только что переданное пользователем значение: двигаем вторую границу.
+    if (hasMin) maxMemoryMb = normalizedMin
+    else normalizedMin = maxMemoryMb
+  }
+  next.minMemoryMb = normalizedMin
+  next.maxMemoryMb = maxMemoryMb
   next.defaultGameWidth = clamp(next.defaultGameWidth, 320, 7680)
   next.defaultGameHeight = clamp(next.defaultGameHeight, 240, 4320)
   next.downloadConcurrency = clamp(
@@ -327,16 +396,10 @@ export function resetSettings(): AppSettings {
 }
 
 export function getWindowState(): WindowState {
-  const stored = getStore().get('window')
-  const state: WindowState = {
-    ...DEFAULT_WINDOW,
-    ...stored,
-    width: clamp(stored?.width ?? DEFAULT_WINDOW.width, DEFAULT_WINDOW.minWidth, 7680),
-    height: clamp(stored?.height ?? DEFAULT_WINDOW.height, DEFAULT_WINDOW.minHeight, 4320),
-  }
+  const state = parseWindowState(asRecord(getStore().get('window')))
 
   // Одноразовая миграция старых размеров окна на актуальный размер.
-  if ((stored?.windowVersion ?? 1) < WINDOW_VERSION) {
+  if ((state.windowVersion ?? 1) < WINDOW_VERSION) {
     const previousWidths = new Set([
       800, 825, 850, 875, 900, 950, 1000, 1100, 1150, 1200, 1280, 1360,
     ])
@@ -359,7 +422,52 @@ export function getWindowState(): WindowState {
 }
 
 export function saveWindowState(state: WindowState): void {
-  getStore().set('window', { ...state, windowVersion: WINDOW_VERSION })
+  getStore().set('window', {
+    ...parseWindowState(asRecord(state)),
+    windowVersion: WINDOW_VERSION,
+  })
+}
+
+function parseWindowState(raw: Record<string, unknown>): WindowState {
+  const x = finiteCoordinate(raw.x)
+  const y = finiteCoordinate(raw.y)
+  const version =
+    typeof raw.windowVersion === 'number' && Number.isFinite(raw.windowVersion)
+      ? Math.max(1, Math.round(raw.windowVersion))
+      : 1
+  return {
+    ...(x !== undefined ? { x } : {}),
+    ...(y !== undefined ? { y } : {}),
+    width: finiteIntOr(raw.width, DEFAULT_WINDOW.width, DEFAULT_WINDOW.minWidth, 7680),
+    height: finiteIntOr(raw.height, DEFAULT_WINDOW.height, DEFAULT_WINDOW.minHeight, 4320),
+    maximized: raw.maximized === true,
+    windowVersion: version,
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+function finiteIntOr(value: unknown, fallback: number, min: number, max: number): number {
+  const candidate =
+    typeof value === 'number' && Number.isFinite(value)
+      ? value
+      : typeof fallback === 'number' && Number.isFinite(fallback)
+        ? fallback
+        : min
+  return clamp(candidate, min, max)
+}
+
+function finiteCoordinate(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
+  return Math.round(value)
+}
+
+function boolOr(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback
 }
 
 function clamp(value: number, min: number, max: number): number {

@@ -1,6 +1,10 @@
 import { BrowserWindow } from 'electron'
 import { IPC } from '@shared/constants'
-import type { ModInstallProgress, PendingResourceDownload } from '@shared/types/modrinth'
+import type {
+  ModInstallProgress,
+  PendingResourceDownload,
+  ResourceInstallSelection,
+} from '@shared/types/modrinth'
 import { inspectMod, installMod, searchMods } from '../modrinth/api'
 import { readInstanceById } from '../instances/instanceScanner'
 import {
@@ -12,6 +16,8 @@ import {
 } from '../resources/library'
 import {
   cancelResourceDownload,
+  createResourceControl,
+  disposeResourceControl,
   hasResourceControl,
   pauseResourceDownload,
   resumeResourceDownload,
@@ -49,9 +55,55 @@ export function registerModsHandlers(): void {
   registerHandler(
     IPC.mods.install,
     async (_event, ...args) => {
-      const instanceId = typeof args[0] === 'string' ? args[0] : ''
-      const projectId = typeof args[1] === 'string' ? args[1] : ''
-      return installMod(instanceId, projectId, args[2], broadcastProgress)
+      const instanceId = typeof args[0] === 'string' ? args[0].trim() : ''
+      const projectId = typeof args[1] === 'string' ? args[1].trim() : ''
+      if (!instanceId || !projectId) {
+        throw new AppException('VALIDATION_FAILED', 'Не указан мод или версия для установки.')
+      }
+      const options =
+        args[2] && typeof args[2] === 'object' && !Array.isArray(args[2])
+          ? (args[2] as Record<string, unknown>)
+          : {}
+      const selection: ResourceInstallSelection = {
+        source: 'modrinth',
+        kind: 'mod',
+        projectId,
+        title:
+          typeof options.title === 'string' && options.title.trim()
+            ? options.title.trim()
+            : projectId,
+        versionId: typeof options.versionId === 'string' ? options.versionId.trim() : '',
+      }
+      // Установка мода из старой модалки тоже становится фоновой загрузкой:
+      // её видно в главном меню, можно поставить на паузу/отменить и продолжить
+      // после перезапуска.
+      const { key, control } = createResourceControl(instanceId, selection, broadcastProgress)
+      try {
+        return await installMod(
+          instanceId,
+          projectId,
+          args[2],
+          (progress) => control.progress(progress),
+          control,
+        )
+      } catch (error) {
+        if (!control.cancelled) {
+          // Терминальное событие при ошибке: карточка загрузки не должна
+          // остаться в списке навсегда.
+          control.progress({
+            instanceId,
+            projectId,
+            title: selection.title,
+            stage: 'cancelled',
+            percent: 0,
+            installedFiles: 0,
+            totalFiles: 0,
+          })
+        }
+        throw error
+      } finally {
+        disposeResourceControl(key, control)
+      }
     },
     'INSTANCES_FAILED',
   )

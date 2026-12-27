@@ -51,6 +51,7 @@ export function DefaultIconModal({
   const [tab, setTab] = useState<TabId>('all')
   const [saving, setSaving] = useState(false)
   const [query, setQuery] = useState('')
+  const customIconsLoaded = useCustomIconsStore((state) => state.loaded)
 
   useEffect(() => {
     if (!open) return
@@ -61,6 +62,15 @@ export function DefaultIconModal({
     setQuery('')
     void useCustomIconsStore.getState().load()
   }, [open, value])
+
+  // Значение по умолчанию могло ссылаться на удалённый пользовательский значок:
+  // после загрузки списка не оставляем «висячий» выбор и не сохраняем его снова.
+  useEffect(() => {
+    if (!open || !customIconsLoaded) return
+    if (isCustomIconKey(selected) && !customIcons.some((icon) => icon.key === selected)) {
+      setSelected(DEFAULT_INSTANCE_ICON)
+    }
+  }, [open, customIconsLoaded, customIcons, selected])
 
   const options = useMemo(() => {
     const source =
@@ -97,9 +107,16 @@ export function DefaultIconModal({
       : t('icon.grass')
 
   const submit = async (): Promise<void> => {
+    // Если выбранный пользовательский значок успели удалить, сохраняем
+    // встроенный значок по умолчанию, а не висячий ключ.
+    const next =
+      isCustomIconKey(selected) && !customIcons.some((icon) => icon.key === selected)
+        ? DEFAULT_INSTANCE_ICON
+        : selected
+    setSelected(next)
     setSaving(true)
     try {
-      if (await onSelect(selected)) onClose()
+      if (await onSelect(next)) onClose()
     } finally {
       setSaving(false)
     }

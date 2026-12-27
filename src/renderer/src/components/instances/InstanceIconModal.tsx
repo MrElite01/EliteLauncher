@@ -15,6 +15,7 @@ import {
 import { cn } from '../../lib/utils'
 import { useCustomIconsStore } from '../../store/customIcons'
 import { useInstancesStore } from '../../store/instances'
+import { useSettingsStore } from '../../store/settings'
 import { useUiStore } from '../../store/ui'
 import { Button } from '../ui/Button'
 import { Modal } from '../ui/Modal'
@@ -147,6 +148,15 @@ export function InstanceIconModal() {
     try {
       await removeCustomIcon(key)
       if (selected === key) setSelected(DEFAULT_INSTANCE_ICON)
+      // Если удалённый значок был выбран значком новых версий, сразу убираем
+      // висячую ссылку и в локальном сторе настроек (main тоже её сбрасывает).
+      const settingsState = useSettingsStore.getState()
+      if (settingsState.settings.defaultInstanceIcon === key) {
+        settingsState.applyRemote({
+          ...settingsState.settings,
+          defaultInstanceIcon: DEFAULT_INSTANCE_ICON,
+        })
+      }
       setConfirmKey(null)
       await refreshInstances()
     } catch (cause) {

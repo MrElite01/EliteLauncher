@@ -191,7 +191,12 @@ export async function readZipEntryBytes(
     await handle.read(compressed, 0, entry.compressedSize, dataStart)
 
     if (entry.compressionMethod === 0) return compressed
-    if (entry.compressionMethod === 8) return zlib.inflateRawSync(compressed)
+    if (entry.compressionMethod === 8) {
+      // Ограничиваем размер распакованных данных: подменённый заголовок
+      // архива не должен позволять «раздуть» ответ больше maxBytes.
+      const inflated = zlib.inflateRawSync(compressed, { maxOutputLength: maxBytes })
+      return inflated.length <= maxBytes ? inflated : null
+    }
     return null
   } catch {
     return null
@@ -524,12 +529,23 @@ export async function readModMetadataFromEntries(
     const data = parseJson(text)
     const quiltLoader = data?.quilt_loader as Record<string, unknown> | undefined
     id = id || stringValue(quiltLoader?.id)
-    const depends = Array.isArray(data?.depends) ? data.depends : []
-    const minecraft = depends.find(
-      (item) =>
-        item && typeof item === 'object' && (item as Record<string, unknown>).id === 'minecraft',
-    ) as Record<string, unknown> | undefined
-    variants.push({ loader: 'quilt', mcRange: rangeValue(minecraft?.versions) })
+    // Quilt хранит зависимости в quilt_loader.depends; старый формат — в корневом depends.
+    const depends: unknown = Array.isArray(quiltLoader?.depends)
+      ? quiltLoader.depends
+      : Array.isArray(data?.depends)
+        ? data.depends
+        : (quiltLoader?.depends ?? data?.depends)
+    let quiltMcRange: string | undefined
+    if (Array.isArray(depends)) {
+      const minecraft = depends.find(
+        (item) =>
+          item && typeof item === 'object' && (item as Record<string, unknown>).id === 'minecraft',
+      ) as Record<string, unknown> | undefined
+      quiltMcRange = rangeValue(minecraft?.versions) ?? rangeValue(minecraft?.version)
+    } else if (depends && typeof depends === 'object') {
+      quiltMcRange = rangeValue((depends as Record<string, unknown>).minecraft)
+    }
+    variants.push({ loader: 'quilt', mcRange: quiltMcRange })
   }
 
   if (lower.includes('meta-inf/mods.toml')) {

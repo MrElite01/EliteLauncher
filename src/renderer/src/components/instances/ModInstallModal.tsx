@@ -23,16 +23,20 @@ interface TargetOutcome {
   instance: Instance
   result?: ModInstallResult
   error?: string
+  cancelled?: boolean
 }
 
 export function ModInstallModal({
   project,
   instanceIds,
+  force = false,
   onClose,
   onInstalled,
 }: {
   project: ModrinthSearchHit | null
   instanceIds: string[]
+  /** «Всё равно установить»: разрешить несовместимую версию. */
+  force?: boolean
   onClose: () => void
   onInstalled?: (instanceId: string) => Promise<void> | void
 }) {
@@ -40,15 +44,24 @@ export function ModInstallModal({
   const projectId = project?.projectId ?? ''
   const selectionKey = instanceIds.join('|')
 
+  const tRef = useRef(t)
+  tRef.current = t
+  const onInstalledRef = useRef(onInstalled)
+  onInstalledRef.current = onInstalled
+
   const [step, setStep] = useState<Step>('installing')
   const [outcomes, setOutcomes] = useState<TargetOutcome[]>([])
   const [progress, setProgress] = useState<ModInstallProgress | null>(null)
+  const [cancelling, setCancelling] = useState(false)
   const activeIdRef = useRef<string | null>(null)
+  const stopRef = useRef(false)
   const [activeId, setActiveId] = useState<string | null>(null)
 
   useEffect(() => {
     if (!project) return
     let active = true
+    stopRef.current = false
+    setCancelling(false)
     setStep('installing')
     setOutcomes([])
     setProgress(null)
@@ -61,27 +74,53 @@ export function ModInstallModal({
       const results: TargetOutcome[] = []
       for (const instance of targets) {
         if (!active) return
+        if (stopRef.current) {
+          results.push({ instance, cancelled: true })
+          continue
+        }
         activeIdRef.current = instance.id
         setActiveId(instance.id)
         setProgress(null)
         try {
-          const result = await ipc.mods.install(instance.id, projectId)
-          results.push({ instance, result })
-          notify.success(
-            t('mods.installedTitle'),
-            t('mods.installedCount', {
-              count: result.installed.length,
-              skipped: result.skipped.length,
-            }),
-          )
-          await onInstalled?.(instance.id)
+          const result = await ipc.mods.install(instance.id, projectId, {
+            title: project.title,
+            ...(force ? { force: true } : {}),
+          })
+          if (result.installed.length === 0 && stopRef.current) {
+            results.push({ instance, cancelled: true })
+          } else if (result.installed.length === 0) {
+            results.push({ instance, result })
+            notify.info(
+              tRef.current('mods.installSkipped'),
+              result.skipped[0]?.reason ?? tRef.current('mods.installSkippedDesc'),
+            )
+          } else {
+            results.push({ instance, result })
+            notify.success(
+              tRef.current('mods.installedTitle'),
+              tRef.current('mods.installedCount', {
+                count: result.installed.length,
+                skipped: result.skipped.length,
+              }),
+            )
+          }
+          try {
+            await onInstalledRef.current?.(instance.id)
+          } catch {
+            // Ошибка обновления списка не должна превращать успешную установку в ошибку.
+          }
         } catch (cause) {
-          results.push({ instance, error: describeError(cause, t) })
+          if (stopRef.current) {
+            results.push({ instance, cancelled: true })
+          } else {
+            results.push({ instance, error: describeError(cause, tRef.current) })
+          }
         }
       }
       if (!active) return
       activeIdRef.current = null
       setActiveId(null)
+      setCancelling(false)
       setOutcomes(results)
       setStep('done')
     })()
@@ -91,16 +130,20 @@ export function ModInstallModal({
       activeIdRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project, projectId, selectionKey, t])
+  }, [project, projectId, selectionKey, force])
 
   useEffect(() => {
-    if (!project) return
+    if (!projectId) return
     return ipc.mods.onProgress((next) => {
       if (next.projectId === projectId && next.instanceId === activeIdRef.current) {
+        if (next.stage === 'cancelled') {
+          // Отмену могли запустить и из списка фоновых загрузок.
+          stopRef.current = true
+        }
         setProgress(next)
       }
     })
-  }, [project, projectId])
+  }, [projectId])
 
   if (!project) return null
 
@@ -109,17 +152,48 @@ export function ModInstallModal({
     .filter((instance): instance is Instance => Boolean(instance))
   const target = targetInstances.length === 1 ? targetInstances[0] : null
 
+  const cancelInstall = async (): Promise<void> => {
+    if (step !== 'installing') {
+      onClose()
+      return
+    }
+    if (cancelling) return
+    const instanceId = activeIdRef.current
+    if (!instanceId) {
+      onClose()
+      return
+    }
+    setCancelling(true)
+    try {
+      const stopped = await ipc.resources.cancel(instanceId, projectId)
+      if (stopped) stopRef.current = true
+      else setCancelling(false)
+    } catch {
+      setCancelling(false)
+    }
+  }
+
   const stageLabel = progress
     ? progress.stage === 'resolving'
       ? t('mods.stage.resolving')
       : progress.stage === 'downloading'
         ? t('mods.stage.downloading')
-        : t('mods.stage.done')
+        : progress.stage === 'cancelled'
+          ? t('mods.installCancelledTitle')
+          : t('mods.stage.done')
     : ''
 
+  const allCancelled = outcomes.length > 0 && outcomes.every((outcome) => outcome.cancelled)
+  const anyInstalled = outcomes.some((outcome) => (outcome.result?.installed.length ?? 0) > 0)
   const title =
     step === 'done'
-      ? t('mods.installedTitle')
+      ? allCancelled
+        ? t('mods.installCancelledTitle')
+        : anyInstalled
+          ? t('mods.installedTitle')
+          : outcomes.some((outcome) => outcome.error)
+            ? t('common.error')
+            : t('mods.installSkipped')
       : t('mods.installTargetTitle', { name: project.title })
 
   const description =
@@ -138,9 +212,16 @@ export function ModInstallModal({
       width="max-w-xl"
       busy={step === 'installing'}
       footer={
-        <Button variant="ghost" onClick={onClose} disabled={step === 'installing'}>
-          {step === 'done' ? t('common.close') : t('common.cancel')}
-        </Button>
+        step === 'done' ? (
+          <Button variant="secondary" onClick={onClose}>
+            {t('common.close')}
+          </Button>
+        ) : (
+          <Button variant="ghost" onClick={() => void cancelInstall()} disabled={cancelling}>
+            {cancelling && <Loader2 size={12} className="animate-spin" />}
+            {t('common.cancel')}
+          </Button>
+        )
       }
     >
       <div className="space-y-3">
@@ -171,35 +252,67 @@ export function ModInstallModal({
 
         {step === 'done' && (
           <div className="space-y-1.5">
-            {outcomes.map((outcome) => (
-              <div
-                key={outcome.instance.id}
-                className={cn(
-                  'flex items-start gap-2 rounded border px-2.5 py-2 text-[10px] leading-relaxed',
-                  outcome.error
-                    ? 'border-danger/35 bg-danger/10 text-danger'
-                    : 'border-success/35 bg-success/10 text-success',
-                )}
-              >
-                {outcome.error ? (
-                  <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-                ) : (
-                  <CheckCircle2 size={13} className="mt-0.5 shrink-0" />
-                )}
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate font-medium text-fg">
-                    {outcome.instance.name}
+            {outcomes.map((outcome) => {
+              const emptyResult =
+                !outcome.error &&
+                !outcome.cancelled &&
+                Boolean(outcome.result) &&
+                outcome.result?.installed.length === 0
+              return (
+                <div
+                  key={outcome.instance.id}
+                  className={cn(
+                    'flex items-start gap-2 rounded border px-2.5 py-2 text-[10px] leading-relaxed',
+                    outcome.error
+                      ? 'border-danger/35 bg-danger/10 text-danger'
+                      : outcome.cancelled
+                        ? 'border-warning/35 bg-warning/10 text-warning'
+                        : emptyResult
+                          ? 'border-border bg-card text-muted'
+                          : 'border-success/35 bg-success/10 text-success',
+                  )}
+                >
+                  {outcome.error ? (
+                    <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                  ) : outcome.cancelled ? (
+                    <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                  ) : emptyResult ? (
+                    <AlertTriangle size={13} className="mt-0.5 shrink-0 text-warning" />
+                  ) : (
+                    <CheckCircle2 size={13} className="mt-0.5 shrink-0" />
+                  )}
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate font-medium text-fg">
+                      {outcome.instance.name}
+                    </span>
+                    {outcome.error ? (
+                      <span className="block">{outcome.error}</span>
+                    ) : outcome.cancelled ? (
+                      <>
+                        <span className="block">{t('mods.installCancelledTitle')}</span>
+                        <span className="mt-0.5 block text-[9px] leading-relaxed opacity-80">
+                          {t('mods.installCancelledDesc')}
+                        </span>
+                      </>
+                    ) : emptyResult ? (
+                      <>
+                        <span className="block">{t('mods.installSkipped')}</span>
+                        <span className="mt-0.5 block text-[9px] leading-relaxed opacity-80">
+                          {outcome.result?.skipped[0]?.reason ?? t('mods.installSkippedDesc')}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="block">
+                        {t('mods.installedCount', {
+                          count: outcome.result?.installed.length ?? 0,
+                          skipped: outcome.result?.skipped.length ?? 0,
+                        })}
+                      </span>
+                    )}
                   </span>
-                  <span className="block">
-                    {outcome.error ??
-                      t('mods.installedCount', {
-                        count: outcome.result?.installed.length ?? 0,
-                        skipped: outcome.result?.skipped.length ?? 0,
-                      })}
-                  </span>
-                </span>
-              </div>
-            ))}
+                </div>
+              )
+            })}
           </div>
         )}
       </div>

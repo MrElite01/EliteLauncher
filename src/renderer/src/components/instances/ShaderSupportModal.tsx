@@ -17,17 +17,22 @@ export function ShaderSupportModal({
   const { t } = useI18n()
   if (!instance) return null
 
-  const usesOptifine = instance.loader === 'vanilla' || instance.loader === 'forge'
+  // Технологию выбираем по тексту причины, если она там названа, и только
+  // при её отсутствии — по загрузчику версии. Саму причину показываем всегда.
+  const mentionsOptifine = Boolean(reason && /optifine/i.test(reason))
+  const mentionsIris = Boolean(reason && /iris|oculus|fabric|quilt/i.test(reason))
+  const usesOptifine = mentionsOptifine
+    ? true
+    : mentionsIris
+      ? false
+      : instance.loader === 'vanilla' || instance.loader === 'forge'
   const description = usesOptifine
     ? t('shader.supportMissingOptifineDesc', { version: instance.mcVersion })
     : t('shader.supportMissingIrisDesc', { version: instance.mcVersion })
   const hint = usesOptifine
     ? t('shader.supportMissingOptifineHint')
     : t('shader.supportMissingIrisHint')
-  const detail =
-    reason && (usesOptifine ? /optifine/i.test(reason) : !/optifine/i.test(reason))
-      ? reason
-      : undefined
+  const detail = reason?.trim() || undefined
 
   return (
     <Modal

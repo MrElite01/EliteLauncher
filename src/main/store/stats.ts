@@ -128,23 +128,32 @@ function normalizeLaunches(value: unknown): GameLaunchRecord[] {
 function writeFile(data: StatsFile): void {
   const target = statsPath()
   const temporary = `${target}.${process.pid}.tmp`
-  fs.mkdirSync(path.dirname(target), { recursive: true })
-  fs.writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
   try {
-    fs.renameSync(temporary, target)
-    return
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
+    try {
+      fs.renameSync(temporary, target)
+      return
+    } catch (error) {
+      logger.warn('Не удалось атомарно заменить stats.json, пробуем копирование', error)
+    }
+    try {
+      fs.copyFileSync(temporary, target)
+    } finally {
+      try {
+        fs.rmSync(temporary, { force: true })
+      } catch (cleanupError) {
+        logger.warn('Не удалось удалить временный файл stats.json', cleanupError)
+      }
+    }
   } catch (error) {
-    logger.warn('Не удалось атомарно заменить stats.json, пробуем копирование', error)
-  }
-
-  try {
-    fs.copyFileSync(temporary, target)
-    fs.rmSync(temporary, { force: true })
-  } catch (error) {
-    logger.error('Не удалось записать stats.json, данные остались в tmp-файле', {
-      temporary,
-      error,
-    })
+    try {
+      fs.rmSync(temporary, { force: true })
+    } catch {
+      // Не удалось очистить временный файл — исходная ошибка важнее.
+    }
+    logger.error('Не удалось записать stats.json', error)
+    throw error
   }
 }
 
@@ -167,11 +176,17 @@ export function recordGameLaunch(instance: Instance, startedAt: number): void {
     loader: instance.loader,
     startedAt,
   }
-  cache = {
+  const next: StatsFile = {
     ...data,
     launches: [launch, ...data.launches].slice(0, MAX_LAUNCHES),
   }
-  writeFile(cache)
+  try {
+    writeFile(next)
+  } catch (error) {
+    logger.warn('Не удалось сохранить статистику запуска', error)
+    return
+  }
+  cache = next
 }
 
 /** Вызывается перед удалением папки версии, чтобы время игры не потерялось. */
@@ -190,8 +205,9 @@ export function archiveDeletedInstance(instance: Instance): void {
     0,
     MAX_ARCHIVED,
   )
-  cache = { ...data, archived }
-  writeFile(cache)
+  const next: StatsFile = { ...data, archived }
+  writeFile(next)
+  cache = next
 }
 
 function isLoader(value: unknown): value is LoaderType {

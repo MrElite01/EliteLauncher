@@ -56,8 +56,24 @@ interface UnrarResult {
   stderr: Buffer
 }
 
-function runUnrar(args: string[], maxStdout: number): Promise<UnrarResult> {
+const UNRAR_TIMEOUT_MS = 60_000
+const UNRAR_EXTRACT_TIMEOUT_MS = 10 * 60_000
+
+interface UnrarRunOptions {
+  signal?: AbortSignal
+  timeoutMs?: number
+}
+
+function runUnrar(
+  args: string[],
+  maxStdout: number,
+  options: UnrarRunOptions = {},
+): Promise<UnrarResult> {
   return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new Error('Распаковка отменена.'))
+      return
+    }
     const child = spawn(resolveUnrar(), args, {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -67,29 +83,57 @@ function runUnrar(args: string[], maxStdout: number): Promise<UnrarResult> {
     let stdoutSize = 0
     let stderrSize = 0
     let settled = false
+    let timer: NodeJS.Timeout | null = null
+    const timeoutMs = options.timeoutMs ?? UNRAR_TIMEOUT_MS
 
+    const cleanup = (): void => {
+      if (timer) clearTimeout(timer)
+      timer = null
+      options.signal?.removeEventListener('abort', onAbort)
+    }
     const fail = (error: Error): void => {
       if (settled) return
       settled = true
+      cleanup()
+      child.kill()
       reject(error)
     }
+    const onAbort = (): void => {
+      fail(new Error('Распаковка отменена.'))
+    }
+    const armTimer = (): void => {
+      if (timer) clearTimeout(timer)
+      timer = setTimeout(() => {
+        fail(new Error('UnRAR не ответил вовремя.'))
+      }, timeoutMs)
+    }
+
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+    armTimer()
 
     child.stdout?.on('data', (chunk: Buffer) => {
+      armTimer()
       if (stdoutSize >= maxStdout) return
       const part = chunk.subarray(0, Math.max(0, maxStdout - stdoutSize))
       stdoutSize += part.length
       stdoutChunks.push(part)
     })
     child.stderr?.on('data', (chunk: Buffer) => {
+      armTimer()
       if (stderrSize >= MAX_ERROR_OUTPUT) return
       const part = chunk.subarray(0, Math.max(0, MAX_ERROR_OUTPUT - stderrSize))
       stderrSize += part.length
       stderrChunks.push(part)
     })
-    child.once('error', fail)
+    child.once('error', (error) => fail(error))
     child.once('close', (code) => {
       if (settled) return
       settled = true
+      cleanup()
+      if (options.signal?.aborted) {
+        reject(new Error('Распаковка отменена.'))
+        return
+      }
       resolve({
         code,
         stdout: Buffer.concat(stdoutChunks),
@@ -99,9 +143,17 @@ function runUnrar(args: string[], maxStdout: number): Promise<UnrarResult> {
   })
 }
 
-/** Список файлов и папок RAR-архива. */
-export async function readRarEntries(archivePath: string): Promise<ZipEntryInfo[]> {
-  const result = await runUnrar(['lb', '-p-', '-c-', archivePath], MAX_LIST_OUTPUT)
+/** Проверяет, что пути из архива не выводят распаковку за пределы папки. */
+function isSafeArchiveEntryName(rawName: string): boolean {
+  if (!rawName || rawName.includes('\0')) return false
+  const name = rawName.replaceAll('\\', '/')
+  if (name.startsWith('/') || /^[a-zA-Z]:/.test(name)) return false
+  return !name.split('/').some((part) => part === '..')
+}
+
+/** Список сырых имён файлов/папок RAR-архива. */
+async function listRarEntryNames(archivePath: string, signal?: AbortSignal): Promise<string[]> {
+  const result = await runUnrar(['lb', '-p-', '-c-', archivePath], MAX_LIST_OUTPUT, { signal })
   if (result.code !== 0) {
     throw new Error(`UnRAR не смог прочитать архив (код ${result.code ?? '—'})`)
   }
@@ -109,13 +161,21 @@ export async function readRarEntries(archivePath: string): Promise<ZipEntryInfo[
     .split(/\r?\n/)
     .map((line) => line.replace(/\r/g, '').trim())
     .filter(Boolean)
-    .map((name) => ({
-      name,
-      compressionMethod: 0,
-      compressedSize: 0,
-      uncompressedSize: 0,
-      localHeaderOffset: 0,
-    }))
+}
+
+/** Список файлов и папок RAR-архива. */
+export async function readRarEntries(
+  archivePath: string,
+  signal?: AbortSignal,
+): Promise<ZipEntryInfo[]> {
+  const names = await listRarEntryNames(archivePath, signal)
+  return names.filter(isSafeArchiveEntryName).map((name) => ({
+    name,
+    compressionMethod: 0,
+    compressedSize: 0,
+    uncompressedSize: 0,
+    localHeaderOffset: 0,
+  }))
 }
 
 /** Читает текстовый файл из RAR-архива (например, манифест сборки). */
@@ -124,9 +184,10 @@ export async function readRarEntryText(
   targetName: string,
 ): Promise<string | null> {
   const name = targetName.replaceAll('/', '\\')
-  const result = await runUnrar(['p', '-inul', '-p-', archivePath, name], MAX_TEXT_OUTPUT).catch(
-    () => null,
-  )
+  if (!isSafeArchiveEntryName(name) || name.startsWith('\\')) return null
+  const result = await runUnrar(['p', '-inul', '-p-', archivePath, name], MAX_TEXT_OUTPUT, {
+    timeoutMs: UNRAR_TIMEOUT_MS,
+  }).catch(() => null)
   if (!result || result.code !== 0) return null
   return result.stdout.toString('utf8')
 }
@@ -145,86 +206,123 @@ export async function extractRar(
   } = {},
 ): Promise<void> {
   if (options.signal?.aborted) throw new Error('Распаковка отменена.')
+  // Проверяем список файлов до запуска распаковки: никаких абсолютных путей,
+  // дисков и `..` — UnRAR пишет всё строго внутрь destination.
+  const rawNames = await listRarEntryNames(archivePath, options.signal)
+  if (rawNames.some((name) => !isSafeArchiveEntryName(name))) {
+    throw new Error('Архив содержит недопустимые пути файлов.')
+  }
+  if (rawNames.length === 0) {
+    await fs.mkdir(destination, { recursive: true })
+    return
+  }
   await fs.mkdir(destination, { recursive: true })
   const destinationArg = destination.endsWith(path.sep) ? destination : `${destination}${path.sep}`
   const args = ['x', '-o+', '-y', '-p-', archivePath, destinationArg]
 
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(resolveUnrar(), args, {
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const errorChunks: Buffer[] = []
-    let errorSize = 0
-    let percent = 0
-    let settled = false
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(resolveUnrar(), args, {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      const errorChunks: Buffer[] = []
+      let errorSize = 0
+      let percent = 0
+      let settled = false
+      let timer: NodeJS.Timeout | null = null
 
-    const cleanup = (): void => {
-      options.signal?.removeEventListener('abort', onAbort)
-    }
-    const finish = (action: () => void): void => {
-      if (settled) return
-      settled = true
-      cleanup()
-      action()
-    }
-    const onAbort = (): void => {
-      if (!settled) child.kill()
-    }
-    options.signal?.addEventListener('abort', onAbort, { once: true })
-    if (options.signal?.aborted) child.kill()
+      const cleanup = (): void => {
+        if (timer) clearTimeout(timer)
+        timer = null
+        options.signal?.removeEventListener('abort', onAbort)
+      }
+      const fail = (error: Error): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        child.kill()
+        reject(error)
+      }
+      const finish = (action: () => void): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        action()
+      }
+      const onAbort = (): void => {
+        fail(new Error('Распаковка отменена.'))
+      }
+      const armTimer = (): void => {
+        if (timer) clearTimeout(timer)
+        timer = setTimeout(() => {
+          fail(new Error('UnRAR не ответил вовремя.'))
+        }, UNRAR_EXTRACT_TIMEOUT_MS)
+      }
+      options.signal?.addEventListener('abort', onAbort, { once: true })
+      if (options.signal?.aborted) {
+        onAbort()
+        return
+      }
+      armTimer()
 
-    const handleOutput = (chunk: Buffer): void => {
-      const text = chunk.toString('latin1')
-      const matches = text.matchAll(/(\d{1,3})%/g)
-      for (const match of matches) {
-        const value = Number(match[1])
-        if (!Number.isFinite(value)) continue
-        const clamped = Math.min(1, Math.max(0, value / 100))
-        if (clamped > percent) {
-          percent = clamped
-          options.onProgress?.(percent, path.basename(archivePath))
+      const handleOutput = (chunk: Buffer): void => {
+        armTimer()
+        const text = chunk.toString('latin1')
+        const matches = text.matchAll(/(\d{1,3})%/g)
+        for (const match of matches) {
+          const value = Number(match[1])
+          if (!Number.isFinite(value)) continue
+          const clamped = Math.min(1, Math.max(0, value / 100))
+          if (clamped > percent) {
+            percent = clamped
+            options.onProgress?.(percent, path.basename(archivePath))
+          }
         }
       }
-    }
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      handleOutput(chunk)
-      if (errorSize < MAX_ERROR_OUTPUT) {
-        const part = chunk.subarray(0, Math.max(0, MAX_ERROR_OUTPUT - errorSize))
-        errorSize += part.length
-        errorChunks.push(part)
-      }
-    })
-    child.stderr?.on('data', (chunk: Buffer) => {
-      handleOutput(chunk)
-      if (errorSize < MAX_ERROR_OUTPUT) {
-        const part = chunk.subarray(0, Math.max(0, MAX_ERROR_OUTPUT - errorSize))
-        errorSize += part.length
-        errorChunks.push(part)
-      }
-    })
-    child.once('error', (error) => {
-      finish(() => reject(error))
-    })
-    child.once('close', (code) => {
-      finish(() => {
-        if (options.signal?.aborted) {
-          reject(new Error('Распаковка отменена.'))
-          return
+      child.stdout?.on('data', (chunk: Buffer) => {
+        handleOutput(chunk)
+        if (errorSize < MAX_ERROR_OUTPUT) {
+          const part = chunk.subarray(0, Math.max(0, MAX_ERROR_OUTPUT - errorSize))
+          errorSize += part.length
+          errorChunks.push(part)
         }
-        if (code === 0) {
-          options.onProgress?.(1, path.basename(archivePath))
-          resolve()
-          return
+      })
+      child.stderr?.on('data', (chunk: Buffer) => {
+        handleOutput(chunk)
+        if (errorSize < MAX_ERROR_OUTPUT) {
+          const part = chunk.subarray(0, Math.max(0, MAX_ERROR_OUTPUT - errorSize))
+          errorSize += part.length
+          errorChunks.push(part)
         }
-        const details = decodeConsole(Buffer.concat(errorChunks)).trim().slice(-1000)
-        reject(
-          new Error(
-            `UnRAR не смог распаковать архив (код ${code ?? '—'})${details ? `: ${details}` : ''}`,
-          ),
-        )
+      })
+      child.once('error', (error) => {
+        fail(error)
+      })
+      child.once('close', (code) => {
+        finish(() => {
+          if (options.signal?.aborted) {
+            reject(new Error('Распаковка отменена.'))
+            return
+          }
+          if (code === 0) {
+            options.onProgress?.(1, path.basename(archivePath))
+            resolve()
+            return
+          }
+          const details = decodeConsole(Buffer.concat(errorChunks)).trim().slice(-1000)
+          reject(
+            new Error(
+              `UnRAR не смог распаковать архив (код ${code ?? '—'})${details ? `: ${details}` : ''}`,
+            ),
+          )
+        })
       })
     })
-  })
+  } catch (error) {
+    // Отмена/таймаут/ошибка не должны оставлять полураспакованную сборку.
+    await fs.rm(destination, { recursive: true, force: true }).catch(() => undefined)
+    throw error
+  }
 }

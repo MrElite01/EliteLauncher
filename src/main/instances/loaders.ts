@@ -16,6 +16,9 @@ import {
 import { ensureJava } from '../minecraft/java'
 import { ensureForge172Java8Patch } from '../minecraft/forgePatch'
 import { LaunchCancelledError, cancellationSignal, isLaunchCancelled } from '../minecraft/cancel'
+import { replaceFileAtomic } from '../minecraft/atomicFile'
+import { matchesLoaderFamilyId, matchesLoaderVersionId } from '../minecraft/loaderProfile'
+import { resolveInsideDirectory } from '../minecraft/safePath'
 import type { LoaderReporter } from './loaderProgress'
 import { readZipEntryText } from './modMetadata'
 
@@ -143,7 +146,8 @@ function compareVersions(a: string, b: string): number {
 async function fetchJson(url: string): Promise<unknown> {
   try {
     return await fetchJsonRequest<unknown>([url])
-  } catch {
+  } catch (error) {
+    if (isLaunchCancelled(error)) throw error
     return null
   }
 }
@@ -159,9 +163,13 @@ async function fetchJsonWithStatus(url: string): Promise<{ status: number; data:
       headers: { Accept: 'application/json' },
     })
     if (!response.ok) return { status: response.status, data: null }
-    const data = (await response.json().catch(() => null)) as unknown
+    const data = (await response.json().catch((error: unknown) => {
+      if (isLaunchCancelled(error)) throw error
+      return null
+    })) as unknown
     return { status: response.status, data }
-  } catch {
+  } catch (error) {
+    if (isLaunchCancelled(error)) throw error
     return null
   }
 }
@@ -176,7 +184,8 @@ async function fetchProfile(url: string): Promise<Record<string, unknown> | null
 async function fetchText(url: string): Promise<string | null> {
   try {
     return await fetchTextRequest([url])
-  } catch {
+  } catch (error) {
+    if (isLaunchCancelled(error)) throw error
     return null
   }
 }
@@ -513,12 +522,23 @@ export async function applyLoaderProfile(
   const urls = mavenUrls(mavenBases, descriptor.relative)
 
   report('downloading', 22, `Скачивание установщика ${label} ${version}`)
+  // Удаляем старый установщик (и недокачанный .part): без известного SHA1
+  // downloadFile считает существующий файл готовым, даже если он повреждён.
+  await fs.rm(installerPath, { force: true }).catch(() => undefined)
+  await fs.rm(`${installerPath}.part`, { force: true }).catch(() => undefined)
   await downloadFile(urls, installerPath, {
     onProgress: (received, total) => {
       const fraction = total > 0 ? received / total : 0
       report('downloading', 22 + fraction * 33, `${label} installer · ${formatBytes(received)}`)
     },
   })
+  if (!(await isValidZipArchive(installerPath))) {
+    await fs.rm(installerPath, { force: true }).catch(() => undefined)
+    throw new AppException(
+      'INSTANCES_FAILED',
+      `Скачанный установщик ${label} ${version} повреждён. Попробуйте ещё раз.`,
+    )
+  }
 
   report('installing', 55, `Запуск установщика ${label}`)
   const gameDirectory = path.join(instanceDir, '.minecraft')
@@ -683,7 +703,7 @@ async function preferredMavenBases(loader: 'forge' | 'neoforge'): Promise<string
         const response = await fetch(candidate.url, {
           method: 'HEAD',
           signal: AbortSignal.timeout(5000),
-          headers: { 'User-Agent': 'EliteLauncher/0.3.5', Accept: '*/*' },
+          headers: { 'User-Agent': 'EliteLauncher/0.4.0-beta', Accept: '*/*' },
         })
         return response.ok ? { base: candidate.base, ms: Date.now() - started } : null
       } catch {
@@ -801,9 +821,21 @@ async function installLegacyForgeProfile(
   }
 
   const relative = mavenArtifactPath(coordinate)
-  const target = path.join(instanceDir, '.minecraft', 'libraries', relative)
+  const librariesRoot = path.join(instanceDir, '.minecraft', 'libraries')
+  const target = resolveInsideDirectory(librariesRoot, relative)
+  if (!target) {
+    throw new AppException('INSTANCES_FAILED', 'Некорректный путь universal.jar в профиле Forge.')
+  }
   await fs.mkdir(path.dirname(target), { recursive: true })
-  await fs.writeFile(target, data)
+  const temporary = `${target}.${process.pid}.${Date.now().toString(36)}.${Math.random()
+    .toString(36)
+    .slice(2, 8)}.tmp`
+  try {
+    await fs.writeFile(temporary, data)
+    await replaceFileAtomic(temporary, target)
+  } finally {
+    await fs.rm(temporary, { force: true }).catch(() => undefined)
+  }
   if (mcVersion === '1.7.2') await ensureForge172Java8Patch(target)
   const sha1 = await sha1File(target)
 
@@ -882,7 +914,26 @@ async function ensureLauncherProfiles(gameDirectory: string): Promise<void> {
     },
     version: 3,
   }
-  await fs.writeFile(target, `${JSON.stringify(profile, null, 2)}\n`, 'utf8')
+  const payload = `${JSON.stringify(profile, null, 2)}\n`
+  const temporary = `${target}.${process.pid}.${Date.now().toString(36)}.${Math.random()
+    .toString(36)
+    .slice(2, 8)}.tmp`
+  try {
+    await fs.writeFile(temporary, payload, 'utf8')
+    await replaceFileAtomic(temporary, target)
+  } finally {
+    await fs.rm(temporary, { force: true }).catch(() => undefined)
+  }
+}
+
+/** Проверяет, что скачанный файл — читаемый ZIP/JAR-архив. */
+async function isValidZipArchive(filePath: string): Promise<boolean> {
+  try {
+    const zip = new AdmZip(filePath)
+    return zip.getEntries().length > 0
+  } catch {
+    return false
+  }
 }
 
 interface InstallerArtifact {
@@ -924,6 +975,7 @@ async function prefillInstallerLibraries(
   }
 
   const artifacts = new Map<string, InstallerArtifact>()
+  const librariesRoot = path.join(gameDirectory, 'libraries')
 
   const addLibraries = (libraries: unknown): void => {
     if (!Array.isArray(libraries)) return
@@ -935,6 +987,12 @@ async function prefillInstallerLibraries(
         }
       ).downloads?.artifact
       if (!artifact?.path || !artifact.url || artifacts.has(artifact.path)) continue
+      // Пути из метаданных установщика — недоверенные: не выпускаем их за
+      // пределы .minecraft/libraries (иначе path traversal запишет файл куда угодно).
+      if (!resolveInsideDirectory(librariesRoot, artifact.path)) {
+        logger.warn('Пропущена библиотека установщика с некорректным путём', artifact.path)
+        continue
+      }
       artifacts.set(artifact.path, {
         path: artifact.path,
         url: artifact.url,
@@ -982,7 +1040,11 @@ async function prefillInstallerLibraries(
   const concurrency = Math.max(4, Math.min(8, settings.downloadConcurrency))
   await runPool(list, concurrency, async (artifact) => {
     const relative = artifact.path.replaceAll('\\', '/')
-    const target = path.join(gameDirectory, 'libraries', relative)
+    const target = resolveInsideDirectory(librariesRoot, relative)
+    if (!target) {
+      unresolved.push(artifact)
+      return
+    }
     let mavenArtifact = false
     try {
       const host = new URL(artifact.url).hostname.toLowerCase()
@@ -1042,13 +1104,15 @@ async function substituteMissingInstallerLibraries(
   mavenBases: string[],
 ): Promise<boolean> {
   const replacements = new Map<string, { relative: string; sha1: string; size: number }>()
+  const librariesRoot = path.join(gameDirectory, 'libraries')
 
   for (const artifact of unresolved) {
     const key = artifact.path.replaceAll('\\', '/')
     const fallback = INSTALLER_ARTIFACT_FALLBACKS[key]
     if (!fallback || replacements.has(key)) continue
 
-    const target = path.join(gameDirectory, 'libraries', key)
+    const target = resolveInsideDirectory(librariesRoot, key)
+    if (!target) continue
     try {
       await fs.rm(target, { force: true }).catch(() => undefined)
       await fs.rm(`${target}.part`, { force: true }).catch(() => undefined)
@@ -1116,7 +1180,17 @@ async function substituteMissingInstallerLibraries(
     }
 
     if (!changed) return false
-    zip.writeZip(installerPath)
+    // Не перезаписываем установщик на месте: при сбое записи он остался бы
+    // наполовину записанным и все повторы падали бы.
+    const temporary = `${installerPath}.${process.pid}.${Date.now().toString(36)}.${Math.random()
+      .toString(36)
+      .slice(2, 8)}.tmp`
+    try {
+      await fs.writeFile(temporary, zip.toBuffer())
+      await replaceFileAtomic(temporary, installerPath)
+    } finally {
+      await fs.rm(temporary, { force: true }).catch(() => undefined)
+    }
     return true
   } catch (error) {
     logger.warn('Не удалось обновить профиль установщика загрузчика', error)
@@ -1291,13 +1365,18 @@ async function findInstalledLoaderProfile(
     const id = typeof json.id === 'string' ? json.id : entry.name
     const lower = id.toLowerCase()
     const inherits = typeof json.inheritsFrom === 'string' ? json.inheritsFrom : ''
-    const matchesLoader = lower.includes(loader)
-    const matchesVersion = lower.includes(loaderVersion.toLowerCase())
+    const mcLower = mcVersion.toLowerCase()
     const matchesMc =
       inherits === mcVersion ||
-      lower.startsWith(`${mcVersion.toLowerCase()}-`) ||
-      lower.includes(`-${mcVersion.toLowerCase()}-`)
-    if (matchesLoader && matchesVersion && matchesMc && typeof json.mainClass === 'string') {
+      lower.startsWith(`${mcLower}-`) ||
+      lower.includes(`-${mcLower}-`) ||
+      lower.endsWith(`-${mcLower}`)
+    if (
+      matchesLoaderFamilyId(id, loader) &&
+      matchesLoaderVersionId(id, loader, loaderVersion, mcVersion) &&
+      matchesMc &&
+      typeof json.mainClass === 'string'
+    ) {
       logger.info(`Профиль ${loader} найден`, { id, version: loaderVersion })
       return true
     }
@@ -1312,11 +1391,16 @@ async function writeVersionProfile(
 ): Promise<void> {
   const directory = path.join(instanceDir, '.minecraft', 'versions', versionId)
   await fs.mkdir(directory, { recursive: true })
-  await fs.writeFile(
-    path.join(directory, `${versionId}.json`),
-    `${JSON.stringify(json, null, 2)}\n`,
-    'utf8',
-  )
+  const target = path.join(directory, `${versionId}.json`)
+  const temporary = `${target}.${process.pid}.${Date.now().toString(36)}.${Math.random()
+    .toString(36)
+    .slice(2, 8)}.tmp`
+  try {
+    await fs.writeFile(temporary, `${JSON.stringify(json, null, 2)}\n`, 'utf8')
+    await replaceFileAtomic(temporary, target)
+  } finally {
+    await fs.rm(temporary, { force: true }).catch(() => undefined)
+  }
 }
 
 async function readJson(target: string): Promise<Record<string, unknown> | null> {
@@ -1326,7 +1410,8 @@ async function readJson(target: string): Promise<Record<string, unknown> | null>
     return data && typeof data === 'object' && !Array.isArray(data)
       ? (data as Record<string, unknown>)
       : null
-  } catch {
+  } catch (error) {
+    if (isLaunchCancelled(error)) throw error
     return null
   }
 }

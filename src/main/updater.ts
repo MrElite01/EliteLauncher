@@ -110,19 +110,27 @@ function installEvents(): void {
   })
 }
 
+function isUpdateDownloading(): boolean {
+  return state.status === 'downloading' || state.status === 'downloaded'
+}
+
 /** Проверяет обновления. Возвращает актуальное состояние. */
 export async function checkForUpdates(manual = false): Promise<UpdateState> {
-  manualCheck = manual
-
   if (!app.isPackaged) {
-    const next = setState({
+    manualCheck = false
+    return setState({
       status: 'disabled',
       error: 'Автообновление доступно только в установленной версии лаунчера.',
     })
-    manualCheck = false
-    return next
   }
-  if (state.status === 'downloading' || state.status === 'checking') {
+
+  // Скачиваемое или уже скачанное обновление нельзя сбрасывать новой проверкой:
+  // иначе теряется подготовленная установка и прогресс загрузки.
+  if (isUpdateDownloading()) {
+    return state
+  }
+
+  if (state.status === 'checking') {
     // Ручная проверка во время фоновой не запускает второй запрос, но
     // помечает текущее состояние как инициированное пользователем.
     // Флаг сбросит finally той проверки, которая уже выполняется.
@@ -134,12 +142,14 @@ export async function checkForUpdates(manual = false): Promise<UpdateState> {
     return state
   }
 
+  manualCheck = manual
   setState({ status: 'checking' })
   try {
     const result = await autoUpdater.checkForUpdates()
     // Событие update-available обычно уже пришло, но на случай гонки
     // выставляем состояние по результату только если обновление реально есть.
-    if (result?.isUpdateAvailable && result.updateInfo) {
+    // Если за время проверки уже началась загрузка/подготовка — не затираем её.
+    if (result?.isUpdateAvailable && result.updateInfo && !isUpdateDownloading()) {
       setState({
         status: 'available',
         version: result.updateInfo.version,
@@ -149,10 +159,12 @@ export async function checkForUpdates(manual = false): Promise<UpdateState> {
     }
   } catch (error) {
     logger.warn('Не удалось проверить обновления', error)
-    setState({
-      status: 'error',
-      error: error instanceof Error ? error.message : String(error),
-    })
+    if (!isUpdateDownloading()) {
+      setState({
+        status: 'error',
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
   } finally {
     // Флаг ручной проверки не должен «протекать» в следующие фоновые события.
     manualCheck = false

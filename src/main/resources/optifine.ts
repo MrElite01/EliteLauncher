@@ -1,5 +1,7 @@
+import fs from 'node:fs/promises'
 import type { LoaderType } from '@shared/types/instance'
 import { fetchText } from '../minecraft/download'
+import { readZipEntries } from '../instances/modMetadata'
 
 /**
  * OptiFine скачивается только с официального сайта. Прямая ссылка на jar
@@ -121,4 +123,34 @@ export async function resolveOptiFineJar(
     url: new URL(cleaned, `${OPTIFINE_BASE}/`).toString(),
     referer,
   }
+}
+
+const MIN_OPTIFINE_JAR_BYTES = 50_000
+const MAX_OPTIFINE_JAR_BYTES = 100 * 1024 * 1024
+
+/**
+ * Проверяет, что скачанный файл — действительно JAR OptiFine, а не
+ * HTML-заглушка или случайный архив. OptiFine иногда отдаёт страницу ошибки
+ * с кодом 200, поэтому одной сигнатуры ZIP недостаточно.
+ */
+export async function isValidOptiFineJar(filePath: string): Promise<boolean> {
+  const stat = await fs.stat(filePath).catch(() => null)
+  if (!stat?.isFile()) return false
+  if (stat.size < MIN_OPTIFINE_JAR_BYTES || stat.size > MAX_OPTIFINE_JAR_BYTES) return false
+
+  const entries = await readZipEntries(filePath).catch(() => [])
+  if (entries.length < 5) return false
+  const names = entries.map((entry) => entry.name.replaceAll('\\', '/').toLowerCase())
+  if (!names.includes('meta-inf/manifest.mf')) return false
+  return names.some((name) => name === 'optifine' || name.startsWith('optifine/'))
+}
+
+/** Версия Minecraft в имени файла OptiFine совпадает с версией сборки. */
+export function optiFineJarMatchesVersion(fileName: string, mcVersion: string): boolean {
+  const expected = mcVersion.trim()
+  const match = /^OptiFine_([0-9][0-9A-Za-z.]*)_/i.exec(fileName.trim())
+  if (!match?.[1]) return true
+  const version = match[1]
+  if (version === expected) return true
+  return /^\d+\.\d+$/.test(expected) && version === `${expected}.0`
 }

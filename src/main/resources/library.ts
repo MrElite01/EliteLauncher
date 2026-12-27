@@ -39,10 +39,16 @@ import { hasCompatibleModVersion, installMod } from '../modrinth/api'
 import { AppException } from '../utils/ipc'
 import { logger } from '../utils/logger'
 import { createResourceControl, disposeResourceControl } from './controls'
-import { fetchCurseForgeFile, listCurseForgeVersions, searchCurseForge } from './curseforge'
+import {
+  fetchCurseForgeFile,
+  fetchCurseForgeProjectKind,
+  listCurseForgeVersions,
+  searchCurseForge,
+} from './curseforge'
 import { hasOptiFineVersion, resolveOptiFineJar } from './optifine'
 import { translateDescriptions } from './translate'
 import { getSettings } from '../store/settings'
+import { readContentMetadata } from '../instances/modMetadata'
 
 const MODRINTH_API = 'https://api.modrinth.com/v2'
 const FOLDERS: Record<Exclude<ResourceKind, 'modpack'>, string> = {
@@ -216,15 +222,15 @@ export async function installResources(
   report: ProgressReporter = () => undefined,
 ): Promise<ResourceInstallResult> {
   const instanceId = requireString(rawInstanceId, 'Некорректный идентификатор версии.')
-  const instance = await readInstanceById(instanceId)
-  if (!instance) throw new AppException('INSTANCES_FAILED', 'Версия не найдена.')
 
   const selections = normalizeSelections(rawSelections)
   const installed: ResourceInstalledFile[] = []
   const skipped: ResourceInstallResult['skipped'] = []
 
-  // Показываем все выбранные ресурсы сразу: так в главном меню видно очередь
-  // целиком, а не только тот файл, который скачивается сейчас.
+  // Сначала синхронно создаём контролы и показываем все выбранные ресурсы
+  // сразу (в том числе снимаем паузу у возобновляемой очереди), и только
+  // затем читаем версию с диска: вызывающий код получает актуальное
+  // состояние ещё до первого await.
   const pending = selections.map((selection) => {
     const created = createResourceControl(instanceId, selection, report)
     const reportSelection: ProgressReporter = (progress) => created.control.progress(progress)
@@ -240,6 +246,44 @@ export async function installResources(
     return { selection, controlKey: created.key, control: created.control, reportSelection }
   })
 
+  let instance: Instance | null
+  try {
+    instance = await readInstanceById(instanceId)
+  } catch (error) {
+    for (const { controlKey, control, selection } of pending) {
+      if (!control.cancelled) {
+        control.progress({
+          instanceId,
+          projectId: selection.projectId,
+          title: selection.title,
+          stage: 'cancelled',
+          percent: 0,
+          installedFiles: 0,
+          totalFiles: selections.length,
+        })
+      }
+      disposeResourceControl(controlKey, control)
+    }
+    throw error
+  }
+  if (!instance) {
+    for (const { controlKey, control, selection } of pending) {
+      if (!control.cancelled) {
+        control.progress({
+          instanceId,
+          projectId: selection.projectId,
+          title: selection.title,
+          stage: 'cancelled',
+          percent: 0,
+          installedFiles: 0,
+          totalFiles: selections.length,
+        })
+      }
+      disposeResourceControl(controlKey, control)
+    }
+    throw new AppException('INSTANCES_FAILED', 'Версия не найдена.')
+  }
+
   for (const { selection, controlKey, control, reportSelection } of pending) {
     try {
       if (control.cancelled) continue
@@ -254,7 +298,7 @@ export async function installResources(
         const result = await installMod(
           instanceId,
           selection.projectId,
-          { versionId: selection.versionId, force: true },
+          { versionId: selection.versionId || undefined },
           reportSelection,
           control,
         )
@@ -284,14 +328,38 @@ export async function installResources(
         continue
       }
 
+      // Сначала убеждаемся, что сам файл ресурса доступен: иначе нельзя
+      // ставить шейдерный загрузчик ради шейдера, который не скачать.
+      const fileName = safeFileName(version.fileName || `${selection.projectId}.jar`)
+      const folder = FOLDERS[selection.kind]
+      const directory = path.join(instancePath(instanceId), '.minecraft', folder)
+      await fs.mkdir(directory, { recursive: true })
+
+      if (!version.downloadUrl || !/^https?:\/\//i.test(version.downloadUrl)) {
+        skipped.push({
+          projectId: selection.projectId,
+          title: selection.title,
+          reason: 'Источник не отдал ссылку на файл.',
+        })
+        continue
+      }
+
       // Без Iris/OptiFine в игре нет раздела шейдеров, поэтому шейдерпак
       // бесполезен сам по себе — сначала ставим подходящий шейдерный мод.
+      // Терминальный этап вложенной установки не должен закрывать карточку
+      // самого шейдерпака: он завершится только после скачивания.
       if (selection.kind === 'shader') {
+        const nestedReport: ProgressReporter = (progress) =>
+          reportSelection(
+            progress.stage === 'done'
+              ? { ...progress, stage: 'downloading', percent: Math.min(progress.percent, 95) }
+              : progress,
+          )
         const shaderLoader = await ensureShaderLoader(
           instance,
           instanceId,
           selection,
-          reportSelection,
+          nestedReport,
           control,
         )
         if (!shaderLoader.ok) {
@@ -302,20 +370,6 @@ export async function installResources(
           })
           continue
         }
-      }
-
-      const fileName = safeFileName(version.fileName || `${selection.projectId}.jar`)
-      const folder = FOLDERS[selection.kind]
-      const directory = path.join(instancePath(instanceId), '.minecraft', folder)
-      await fs.mkdir(directory, { recursive: true })
-
-      if (!version.downloadUrl) {
-        skipped.push({
-          projectId: selection.projectId,
-          title: selection.title,
-          reason: 'Источник не отдал ссылку на файл.',
-        })
-        continue
       }
 
       reportSelection({
@@ -329,7 +383,10 @@ export async function installResources(
         totalFiles: selections.length,
         ...(version.fileSize ? { downloadedBytes: 0, totalBytes: version.fileSize } : {}),
       })
-      await downloadFile([version.downloadUrl], path.join(directory, fileName), {
+      const targetPath = path.join(directory, fileName)
+      const existedBefore = Boolean(await fs.stat(targetPath).catch(() => null))
+      await downloadFile([version.downloadUrl], targetPath, {
+        ...(version.sha1 ? { expectedSha1: version.sha1, verifyHash: true } : {}),
         expectedSize: version.fileSize,
         ...(control ? { control } : {}),
         onProgress: (received, total) => {
@@ -347,6 +404,12 @@ export async function installResources(
             ...(totalBytes && totalBytes > 0 ? { downloadedBytes: received, totalBytes } : {}),
           })
         },
+      }).catch(async (error: unknown) => {
+        // Неудачная/отменённая загрузка не должна оставлять недокачанный
+        // целевой файл (раньше его там не было) или осиротевший .part.
+        await fs.rm(`${targetPath}.part`, { force: true }).catch(() => undefined)
+        if (!existedBefore) await fs.rm(targetPath, { force: true }).catch(() => undefined)
+        throw error
       })
       installed.push({
         source: selection.source,
@@ -481,6 +544,7 @@ async function installModpack(
       archiveSize > 0 ? { downloaded: 0, total: archiveSize } : undefined,
     )
     await downloadFile([version.downloadUrl], archivePath, {
+      ...(version.sha1 ? { expectedSha1: version.sha1, verifyHash: true } : {}),
       ...(version.fileSize ? { expectedSize: version.fileSize } : {}),
       control,
       onProgress: (received, total) => {
@@ -599,6 +663,7 @@ async function installModpack(
       path.join(tempDir, 'extract'),
       minecraftDir,
       pack.overrides,
+      control,
     )
     for (const file of overrides.files) {
       const pathKey = file.path.toLowerCase()
@@ -703,6 +768,12 @@ async function readCursePack(archivePath: string): Promise<PackContents> {
   const entries: PackFileEntry[] = []
   const skipped: ModInstallSkip[] = []
   const seen = new Set<string>()
+  const packFolders: Record<Exclude<ResourceKind, 'modpack'>, string> = {
+    mod: 'mods',
+    resourcepack: 'resourcepacks',
+    shader: 'shaderpacks',
+  }
+  const projectKinds = new Map<string, ResourceKind | null>()
 
   for (const raw of files) {
     if (!raw || typeof raw !== 'object') continue
@@ -721,34 +792,41 @@ async function readCursePack(archivePath: string): Promise<PackContents> {
 
     try {
       const resolved = await fetchCurseForgeFile(projectId, fileId)
-      if (!resolved.downloadUrl) {
+      if (!resolved.downloadUrl || !/^https?:\/\//i.test(resolved.downloadUrl)) {
         skipped.push({
           projectId,
           title: resolved.fileName || `${projectId}:${fileId}`,
-          reason: 'CurseForge не отдал ссылку на файл.',
+          reason: 'CurseForge не отдал безопасную ссылку на файл.',
         })
         continue
       }
 
       const name = safeFileName(resolved.fileName || `${projectId}-${fileId}.jar`)
-      const lower = name.toLowerCase()
-      const folder = lower.endsWith('.jar') ? 'mods' : lower.endsWith('.zip') ? 'resourcepacks' : ''
+      if (!projectKinds.has(projectId)) {
+        projectKinds.set(projectId, await fetchCurseForgeProjectKind(projectId))
+      }
+      const kind = projectKinds.get(projectId) ?? null
+      // Папку выбираем по типу проекта CurseForge, а не по расширению:
+      // .jar бывает у шейдеров/модов, .zip — у ресурспаков и шейдеров.
+      const folder = kind && kind !== 'modpack' ? packFolders[kind] : ''
       if (!folder) {
         skipped.push({
           projectId,
           title: name,
-          reason: 'Неизвестный тип файла в сборке.',
+          reason: 'Не удалось определить тип файла в сборке CurseForge.',
         })
         continue
       }
 
       const relative = `${folder}/${name}`
-      if (seen.has(relative)) continue
-      seen.add(relative)
+      const relativeKey = relative.toLowerCase()
+      if (seen.has(relativeKey)) continue
+      seen.add(relativeKey)
 
       entries.push({
         path: relative,
         downloadUrls: [resolved.downloadUrl],
+        ...(resolved.sha1 ? { sha1: resolved.sha1 } : {}),
         ...(resolved.fileSize ? { fileSize: resolved.fileSize } : {}),
       })
     } catch (error) {
@@ -772,51 +850,79 @@ interface PackOverridesResult {
 /**
  * Извлекает архив и копирует папки overrides поверх .minecraft.
  * Уже существовавшие файлы не присваиваются сборке: иначе её удаление
- * могло бы стереть ручные настройки пользователя.
+ * могло бы стереть ручные настройки пользователя. При ошибке/отмене
+ * изменения откатываются, чтобы не оставлять полураспакованную сборку.
  */
 async function applyPackOverrides(
   archivePath: string,
   extractDir: string,
   minecraftDir: string,
   folders: string[],
+  control?: DownloadControl,
 ): Promise<PackOverridesResult> {
   await extractZip(archivePath, extractDir)
+  const backupDir = path.join(extractDir, '.elite-overrides-backup')
 
   const seen = new Set<string>()
   const files: BuildFileEntry[] = []
+  const originals: Array<{ relative: string; existed: boolean }> = []
+  const tracked = new Set<string>()
   let copied = 0
-  for (const folder of folders) {
-    const clean = folder.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
-    if (!clean || clean.split('/').some((part) => part === '..' || part === '.')) continue
-    if (seen.has(clean)) continue
-    seen.add(clean)
+  try {
+    for (const folder of folders) {
+      if (control?.cancelled) throw new DownloadCancelledError()
+      const clean = folder.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
+      if (!clean || clean.split('/').some((part) => part === '..' || part === '.')) continue
+      if (seen.has(clean)) continue
+      seen.add(clean)
 
-    const source = path.join(extractDir, ...clean.split('/'))
-    const stat = await fs.stat(source).catch(() => null)
-    if (!stat?.isDirectory()) continue
+      const source = path.join(extractDir, ...clean.split('/'))
+      const stat = await fs.stat(source).catch(() => null)
+      if (!stat?.isDirectory()) continue
 
-    const relativeFiles = await listFilesRelative(source)
-    copied += relativeFiles.length
+      const relativeFiles = await listFilesRelative(source)
+      copied += relativeFiles.length
 
-    const fresh: string[] = []
-    for (const relative of relativeFiles) {
-      const target = path.join(minecraftDir, ...relative.split('/'))
-      const existing = await fs.stat(target).catch(() => null)
-      if (!existing) fresh.push(relative)
+      const fresh: string[] = []
+      for (const relative of relativeFiles) {
+        const target = path.join(minecraftDir, ...relative.split('/'))
+        const existing = await fs.stat(target).catch(() => null)
+        if (!existing) fresh.push(relative)
+        if (!tracked.has(relative)) {
+          tracked.add(relative)
+          originals.push({ relative, existed: Boolean(existing) })
+          if (existing?.isFile()) {
+            const backup = path.join(backupDir, ...relative.split('/'))
+            await fs.mkdir(path.dirname(backup), { recursive: true })
+            await fs.copyFile(target, backup)
+          }
+        }
+      }
+
+      await fs.cp(source, minecraftDir, { recursive: true, force: true })
+
+      for (const relative of fresh) {
+        const target = path.join(minecraftDir, ...relative.split('/'))
+        const targetStat = await fs.stat(target).catch(() => null)
+        if (!targetStat?.isFile()) continue
+        files.push({
+          path: relative,
+          kind: kindForBuildPath(relative),
+          size: targetStat.size,
+        })
+      }
     }
-
-    await fs.cp(source, minecraftDir, { recursive: true, force: true })
-
-    for (const relative of fresh) {
-      const target = path.join(minecraftDir, ...relative.split('/'))
-      const targetStat = await fs.stat(target).catch(() => null)
-      if (!targetStat?.isFile()) continue
-      files.push({
-        path: relative,
-        kind: kindForBuildPath(relative),
-        size: targetStat.size,
-      })
+  } catch (error) {
+    for (const item of originals.reverse()) {
+      const target = path.join(minecraftDir, ...item.relative.split('/'))
+      if (item.existed) {
+        const backup = path.join(backupDir, ...item.relative.split('/'))
+        await fs.cp(backup, target, { force: true }).catch(() => undefined)
+      } else {
+        await fs.rm(target, { force: true }).catch(() => undefined)
+      }
     }
+    throw error
   }
   return { totalFiles: copied, files }
 }
@@ -972,17 +1078,43 @@ async function hasShaderLoader(instance: Instance): Promise<boolean> {
   // На ванили OptiFine из папки mods не загружается: нужен профиль версии.
   if (instance.loader === 'vanilla') return false
   const modFiles = instance.modFiles ?? []
-  // Oculus и Iris — полноценные шейдерные моды для своих загрузчиков.
-  if (modFiles.some((file) => /iris|oculus/i.test(file))) return true
-  if (!modFiles.some((file) => /optifine/i.test(file))) return false
-  if (instance.loader !== 'forge') return true
-  // На Forge сборка OptiFine для NeoForge не заработает, поэтому считаем
-  // шейдерный загрузчик установленным только при наличии Forge-сборки.
+  const modsDirectory = path.join(instancePath(instance.id), '.minecraft', 'mods')
+  const modIds = new Set<string>()
+  for (const file of modFiles) {
+    if (!/\.jar$/i.test(file)) continue
+    try {
+      const metadata = await readContentMetadata(path.join(modsDirectory, file))
+      const id = metadata.mod?.id?.trim().toLowerCase()
+      if (id) modIds.add(id)
+    } catch {
+      // Нераспознанный jar проверим по строгому шаблону имени ниже.
+    }
+  }
+
+  const allowsIris =
+    instance.loader === 'fabric' || instance.loader === 'quilt' || instance.loader === 'neoforge'
+  if (allowsIris && (modIds.has('iris') || modFiles.some((file) => /^iris[-_.]/i.test(file)))) {
+    return true
+  }
+
+  const allowsOculus = instance.loader === 'forge' || instance.loader === 'neoforge'
+  if (
+    allowsOculus &&
+    (modIds.has('oculus') || modFiles.some((file) => /^oculus[-_.]/i.test(file)))
+  ) {
+    return true
+  }
+
+  if (instance.loader !== 'forge') return false
+  if (modIds.has('optifine')) return true
+  // OptiFine-мод может не содержать mods.toml: узнаём его только по строгому
+  // имени файла и только если сборка OptiFine под Forge для этой версии есть.
+  if (!modFiles.some((file) => /^optifine[-_].*\.jar$/i.test(file))) return false
   try {
     return await hasOptiFineVersion(instance.mcVersion, instance.loader)
   } catch (error) {
     logger.warn('Не удалось проверить совместимость установленного OptiFine', error)
-    return true
+    return false
   }
 }
 
@@ -999,7 +1131,7 @@ async function installModShaderLoader(
       instanceId,
       candidate.projectId,
       // Шейдерный мод обязан подходить версии игры и загрузчику.
-      { requireCompatible: true },
+      {},
       (progress) => {
         // Показываем установку шейдерного мода под выбранным шейдером,
         // чтобы прогресс и запись на диск оставались в одной карточке.
@@ -1362,6 +1494,9 @@ function mapModrinthVersion(raw: RawModrinthVersion): ResourceVersion | null {
     ...(typeof raw.date_published === 'string' ? { publishedAt: raw.date_published } : {}),
     fileName: file.filename,
     ...(typeof file.size === 'number' ? { fileSize: file.size } : {}),
+    ...(typeof file.hashes?.sha1 === 'string' && /^[0-9a-f]{40}$/i.test(file.hashes.sha1.trim())
+      ? { sha1: file.hashes.sha1.trim().toLowerCase() }
+      : {}),
     downloadUrl: file.url,
   }
 }
@@ -1402,14 +1537,19 @@ function normalizeSelections(raw: unknown): ResourceInstallSelection[] {
     const source = parseSource(data.source)
     const kind = parseKind(data.kind)
     const projectId = requireString(data.projectId, 'Не указан ресурс.')
-    const versionId = requireString(data.versionId, 'Не указана версия ресурса.')
+    const versionId = typeof data.versionId === 'string' ? data.versionId.trim() : ''
+    if (!versionId && !(source === 'modrinth' && kind === 'mod')) {
+      throw new AppException('VALIDATION_FAILED', 'Не указана версия ресурса.')
+    }
     const title =
       typeof data.title === 'string' && data.title.trim() ? data.title.trim() : projectId
     const iconUrl =
       typeof data.iconUrl === 'string' && /^https?:\/\//i.test(data.iconUrl.trim())
         ? data.iconUrl.trim().slice(0, 2048)
         : undefined
-    const key = `${source}:${projectId}:${versionId}`
+    // Один проект не может ставиться в очередь дважды: контролы и целевые
+    // файлы у него общие, вторая установка отменила бы первую.
+    const key = `${source}:${projectId}:${kind}`
     if (seen.has(key)) continue
     seen.add(key)
     result.push({ source, kind, projectId, title, versionId, ...(iconUrl ? { iconUrl } : {}) })

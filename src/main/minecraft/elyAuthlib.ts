@@ -5,6 +5,8 @@ import AdmZip from 'adm-zip'
 import { getResourcesPath } from '../paths'
 import { logger } from '../utils/logger'
 import { extractZip } from './archive'
+import { replaceFileAtomic } from './atomicFile'
+import { LaunchCancelledError, cancellationSignal, isLaunchCancelled } from './cancel'
 import { downloadFile } from './download'
 
 const ELY_SYSTEM_BASE = 'https://ely.by/minecraft/system'
@@ -122,6 +124,7 @@ export async function ensureElyAuthlibPatch(
   const tempDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'elite-ely-authlib-'))
   try {
     for (const systemId of candidates) {
+      if (cancellationSignal()?.aborted) throw new LaunchCancelledError()
       const patched = await trySystemPatch(target, systemId, tempDirectory, mcVersion)
       if (patched) return true
     }
@@ -168,6 +171,7 @@ async function applyBundledPatch(target: ElyAuthlibTarget, mcVersion: string): P
     )
     return true
   } catch (error) {
+    if (isLaunchCancelled(error)) throw error
     logger.warn(`Не удалось применить встроенный патч Ely.by для ${target.version}`, error)
     return false
   }
@@ -254,6 +258,7 @@ async function trySystemPatch(
     )
     return true
   } catch (error) {
+    if (isLaunchCancelled(error)) throw error
     logger.warn(`Не удалось применить патч Ely.by ${systemId}`, error)
     return false
   } finally {
@@ -354,19 +359,19 @@ async function injectElyClasses(originalPath: string, patchedPath: string): Prom
     throw new Error('В патче Ely.by отсутствует ElyProfileService')
   }
 
-  const tempPath = `${originalPath}.ely-patch.tmp`
+  const tempPath = uniquePatchTemp(originalPath)
   try {
-    await result.writeZipPromise(tempPath)
-    try {
-      await fs.rename(tempPath, originalPath)
-    } catch {
-      // Windows иногда не даёт заменить файл, который только что читали.
-      await fs.rm(originalPath, { force: true })
-      await fs.rename(tempPath, originalPath)
-    }
+    await fs.writeFile(tempPath, result.toBuffer())
+    await replaceFileAtomic(tempPath, originalPath)
   } finally {
     await fs.rm(tempPath, { force: true }).catch(() => undefined)
   }
+}
+
+function uniquePatchTemp(originalPath: string): string {
+  return `${originalPath}.${process.pid}.${Date.now().toString(36)}.${Math.random()
+    .toString(36)
+    .slice(2, 8)}.ely-patch.tmp`
 }
 
 function normalizeEntryName(name: string): string {
@@ -392,16 +397,10 @@ async function injectClassFiles(
   }
   for (const [name, data] of classFiles) result.addFile(name, data)
 
-  const tempPath = `${originalPath}.ely-patch.tmp`
+  const tempPath = uniquePatchTemp(originalPath)
   try {
-    await result.writeZipPromise(tempPath)
-    try {
-      await fs.rename(tempPath, originalPath)
-    } catch {
-      // Windows иногда не даёт заменить файл, который только что читали.
-      await fs.rm(originalPath, { force: true })
-      await fs.rename(tempPath, originalPath)
-    }
+    await fs.writeFile(tempPath, result.toBuffer())
+    await replaceFileAtomic(tempPath, originalPath)
   } finally {
     await fs.rm(tempPath, { force: true }).catch(() => undefined)
   }

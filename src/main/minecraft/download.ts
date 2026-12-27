@@ -19,11 +19,11 @@ const MAX_JSON_BYTES = 20_000_000
 
 export interface DownloadOptions {
   expectedSha1?: string
-  /** Ожидаемый размер из манифеста — используется для быстрого skip. */
+  /** Ожидаемый размер из манифеста — используется для проверки и продолжения. */
   expectedSize?: number
   /**
-   * Проверять SHA1 даже при совпадающем размере. Нужно для важных файлов
-   * (client.jar, библиотеки при полной установке), чтобы находить повреждения.
+   * Оставлено для совместимости: при заданном expectedSha1 SHA1 уже
+   * проверяется всегда, чтобы находить повреждения независимо от размера.
    */
   verifyHash?: boolean
   /** Сколько раз повторять запрос при сетевой ошибке. */
@@ -33,8 +33,8 @@ export interface DownloadOptions {
   /** Вызывается, когда конкретный URL не смог отдать файл. */
   onMirrorFailed?: (url: string) => void
   /**
-   * Хешировать файл, если его mtime новее этой отметки. Позволяет замечать
-   * повреждения с тем же размером, не перехешируя всё каждый запуск.
+   * Оставлено для совместимости. Теперь при наличии expectedSha1 кэш
+   * проверяется всегда.
    */
   verifyModifiedSince?: number
   onProgress?: (received: number, total: number) => void
@@ -42,6 +42,74 @@ export interface DownloadOptions {
   control?: DownloadControl
   /** Дополнительные заголовки (например, Referer для optifine.net). */
   headers?: Record<string, string>
+}
+
+class HttpStatusError extends Error {
+  constructor(readonly status: number) {
+    super(`HTTP ${status}`)
+    this.name = 'HttpStatusError'
+  }
+}
+
+class RangeMismatchError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'RangeMismatchError'
+  }
+}
+
+function isRangeMismatchError(error: unknown): boolean {
+  return (
+    error instanceof RangeMismatchError ||
+    (error instanceof HttpStatusError && error.status === 416)
+  )
+}
+
+interface ContentRange {
+  start: number
+  end: number
+  total: number | null
+}
+
+function parseContentRange(value: string | undefined): ContentRange | null {
+  if (!value) return null
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(value.trim())
+  if (!match?.[1] || !match[2] || !match[3]) return null
+  const start = Number(match[1])
+  const end = Number(match[2])
+  const total = match[3] === '*' ? null : Number(match[3])
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return null
+  if (total !== null && (!Number.isSafeInteger(total) || total <= end)) return null
+  return { start, end, total }
+}
+
+/**
+ * Очередь загрузок одного и того же целевого файла: две параллельные
+ * операции не должны одновременно писать в общий `.part`.
+ */
+const targetLocks = new Map<string, Promise<void>>()
+
+function targetLockKey(target: string): string {
+  const resolved = path.resolve(target)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+async function withTargetLock<T>(target: string, task: () => Promise<T>): Promise<T> {
+  const key = targetLockKey(target)
+  const previous = targetLocks.get(key) ?? Promise.resolve()
+  let release: () => void = () => undefined
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const queued = previous.catch(() => undefined).then(() => gate)
+  targetLocks.set(key, queued)
+  await previous.catch(() => undefined)
+  try {
+    return await task()
+  } finally {
+    release()
+    if (targetLocks.get(key) === queued) targetLocks.delete(key)
+  }
 }
 
 /**
@@ -71,7 +139,11 @@ export async function downloadFile(
   const signal = abort.signal
 
   try {
-    await downloadWithControl(urls, target, options, control, signal)
+    await withTargetLock(target, async () => {
+      if (external?.aborted) throw new LaunchCancelledError()
+      if (control?.cancelled) throw new DownloadCancelledError()
+      await downloadWithControl(urls, target, options, control, signal)
+    })
   } finally {
     external?.removeEventListener('abort', forwardAbort)
     unsubscribe?.()
@@ -89,12 +161,7 @@ async function downloadWithControl(
   if (existing?.isFile()) {
     const sizeMatches = options.expectedSize === undefined || existing.size === options.expectedSize
     if (sizeMatches) {
-      const modified =
-        options.verifyModifiedSince !== undefined && existing.mtimeMs > options.verifyModifiedSince
-      const shouldHash =
-        Boolean(options.expectedSha1) &&
-        (options.verifyHash === true || options.expectedSize === undefined || modified)
-      if (!shouldHash || !options.expectedSha1) {
+      if (!options.expectedSha1) {
         options.onProgress?.(existing.size, existing.size)
         return
       }
@@ -112,81 +179,117 @@ async function downloadWithControl(
   const retries = Math.max(1, options.retries ?? RETRIES)
   let lastError: unknown = null
 
-  // Файл могли не докачать в прошлый раз — продолжаем с места остановки.
-  const partial = await fs.stat(temp).catch(() => null)
-  let start = partial?.isFile() ? partial.size : 0
-  if (start > 0 && options.expectedSize !== undefined) {
-    if (start > options.expectedSize) {
-      await fs.rm(temp, { force: true }).catch(() => undefined)
-      start = 0
-    } else if (start === options.expectedSize) {
-      const actual = options.expectedSha1 ? await sha1File(temp, signal) : null
-      if (!options.expectedSha1 || actual === options.expectedSha1.toLowerCase()) {
-        await fs.rm(target, { force: true })
-        await fs.rename(temp, target)
-        options.onProgress?.(start, start)
-        return
-      }
-      await fs.rm(temp, { force: true }).catch(() => undefined)
-      start = 0
-    }
-  }
-
-  const usableUrls = urls.filter((url) => Boolean(url.trim()))
-  if (usableUrls.length === 0) {
-    throw new AppException(
-      'DOWNLOAD_FAILED',
-      `Нет URL для скачивания ${path.basename(target)}. Переустановите версию или загрузчик.`,
-    )
-  }
-
-  for (const url of usableUrls) {
-    console.log(`[download] ${url}${start > 0 ? ` (resume from ${start})` : ''}`)
-    for (let attempt = 1; attempt <= retries; attempt += 1) {
-      if (signal.aborted) throw new LaunchCancelledError()
-      if (control?.cancelled) throw new DownloadCancelledError()
-      await control?.wait(signal)
-      try {
-        await downloadOnce(url, temp, options, start, signal, control)
-        const actual = options.expectedSha1 ? await sha1File(temp, signal) : null
-        if (options.expectedSha1 && actual !== options.expectedSha1.toLowerCase()) {
-          throw new Error(
-            `SHA1 не совпадает: ожидался ${options.expectedSha1}, получен ${actual ?? '—'}`,
-          )
+  try {
+    // Файл могли не докачать в прошлый раз — продолжаем с места остановки.
+    const partial = await fs.stat(temp).catch(() => null)
+    let start = partial?.isFile() ? partial.size : 0
+    if (start > 0 && options.expectedSize !== undefined) {
+      if (start > options.expectedSize) {
+        await fs.rm(temp, { force: true }).catch(() => undefined)
+        start = 0
+      } else if (start === options.expectedSize) {
+        if (signal.aborted) throw new LaunchCancelledError()
+        const actual = options.expectedSha1
+          ? await sha1File(temp, signal).catch((error: unknown) => {
+              if (isLaunchCancelled(error)) throw error
+              return ''
+            })
+          : null
+        if (!options.expectedSha1 || actual === options.expectedSha1.toLowerCase()) {
+          if (signal.aborted) throw new LaunchCancelledError()
+          if (control?.cancelled) throw new DownloadCancelledError()
+          await fs.rm(target, { force: true })
+          await fs.rename(temp, target)
+          options.onProgress?.(start, start)
+          return
         }
-        await fs.rm(target, { force: true })
-        await fs.rename(temp, target)
-        return
-      } catch (error) {
-        // Удаление из фоновых загрузок: не оставляем недокачанный файл.
-        if (control?.cancelled) {
-          await fs.rm(temp, { force: true }).catch(() => undefined)
-          throw new DownloadCancelledError()
-        }
-        lastError = error
-        if (isLaunchCancelled(error) || signal.aborted) {
-          // Отмена: не удаляем .part — при следующем запуске продолжим.
-          throw isLaunchCancelled(error) ? error : new LaunchCancelledError()
-        }
-
-        const message = error instanceof Error ? error.message : String(error)
-        const corrupt = /SHA1 не совпадает|Неверный размер/.test(message)
-        if (corrupt || isPermanentHttpError(error)) {
-          await fs.rm(temp, { force: true }).catch(() => undefined)
-          start = 0
-        } else {
-          // Сетевая ошибка: сохраняем скачанные байты, чтобы следующая
-          // попытка продолжила с места обрыва, а не с нуля.
-          const partial = await fs.stat(temp).catch(() => null)
-          start = partial?.isFile() ? partial.size : 0
-        }
-        options.onMirrorFailed?.(url)
-        // 404/403 повторять бессмысленно — переходим к следующему зеркалу.
-        if (isPermanentHttpError(error)) break
-        logger.warn(`Повтор загрузки ${url} (${attempt}/${retries})`, error)
-        if (attempt < retries) await delay(400 * attempt, signal)
+        await fs.rm(temp, { force: true }).catch(() => undefined)
+        start = 0
       }
     }
+
+    const usableUrls = urls.filter((url) => Boolean(url.trim()))
+    if (usableUrls.length === 0) {
+      throw new AppException(
+        'DOWNLOAD_FAILED',
+        `Нет URL для скачивания ${path.basename(target)}. Переустановите версию или загрузчик.`,
+      )
+    }
+
+    for (const url of usableUrls) {
+      console.log(`[download] ${url}${start > 0 ? ` (resume from ${start})` : ''}`)
+      let attempt = 1
+      let rangeRestarts = 0
+      while (attempt <= retries) {
+        if (signal.aborted) throw new LaunchCancelledError()
+        if (control?.cancelled) throw new DownloadCancelledError()
+        await control?.wait(signal)
+        try {
+          await downloadOnce(url, temp, options, start, signal, control)
+          if (control?.cancelled) throw new DownloadCancelledError()
+          if (signal.aborted) throw new LaunchCancelledError()
+          const actual = options.expectedSha1 ? await sha1File(temp, signal) : null
+          if (
+            options.expectedSha1 &&
+            actual?.toLowerCase() !== options.expectedSha1.toLowerCase()
+          ) {
+            throw new Error(
+              `SHA1 не совпадает: ожидался ${options.expectedSha1}, получен ${actual ?? '—'}`,
+            )
+          }
+          if (control?.cancelled) throw new DownloadCancelledError()
+          if (signal.aborted) throw new LaunchCancelledError()
+          await fs.rm(target, { force: true })
+          await fs.rename(temp, target)
+          return
+        } catch (error) {
+          // Удаление из фоновых загрузок: не оставляем недокачанный файл.
+          if (control?.cancelled) {
+            throw new DownloadCancelledError()
+          }
+          if (isLaunchCancelled(error) || signal.aborted) {
+            // Отмена: не удаляем .part — при следующем запуске продолжим.
+            throw isLaunchCancelled(error) ? error : new LaunchCancelledError()
+          }
+
+          if (isRangeMismatchError(error) && start > 0 && rangeRestarts < 1) {
+            // Устаревший .part или сервер не принял диапазон: начинаем с нуля.
+            await fs.rm(temp, { force: true }).catch(() => undefined)
+            start = 0
+            rangeRestarts += 1
+            continue
+          }
+
+          lastError = error
+          const message = error instanceof Error ? error.message : String(error)
+          const corrupt =
+            /SHA1 не совпадает|Неверный размер/.test(message) || isRangeMismatchError(error)
+          if (corrupt || isPermanentHttpError(error)) {
+            await fs.rm(temp, { force: true }).catch(() => undefined)
+            start = 0
+          } else {
+            // Сетевая ошибка: сохраняем скачанные байты, чтобы следующая
+            // попытка продолжила с места обрыва, а не с нуля.
+            const partial = await fs.stat(temp).catch(() => null)
+            start = partial?.isFile() ? partial.size : 0
+          }
+          options.onMirrorFailed?.(url)
+          // 404/403 повторять бессмысленно — переходим к следующему зеркалу.
+          if (isPermanentHttpError(error)) break
+          logger.warn(`Повтор загрузки ${url} (${attempt}/${retries})`, error)
+          const failedAttempt = attempt
+          attempt += 1
+          if (attempt <= retries) await delay(400 * failedAttempt, signal)
+        }
+      }
+    }
+  } catch (error) {
+    if (error instanceof DownloadCancelledError || control?.cancelled) {
+      await fs.rm(temp, { force: true }).catch(() => undefined)
+      if (error instanceof DownloadCancelledError) throw error
+      throw new DownloadCancelledError()
+    }
+    throw error
   }
 
   throw new AppException(
@@ -215,50 +318,75 @@ async function downloadOnce(
     signal,
     options.timeoutMs,
   )
-  const status = response.statusCode ?? 200
-  const append = start > 0 && status === 206
-  const contentLength = Number(response.headers['content-length']) || 0
-  // При 206 без content-length общий размер неизвестен — используем размер
-  // из манифеста, иначе прогресс уходит за 100%.
-  const total = append
-    ? contentLength > 0
-      ? start + contentLength
-      : (options.expectedSize ?? 0)
-    : contentLength || options.expectedSize || 0
-  let received = append ? start : 0
-  options.onProgress?.(received, total)
+  try {
+    const status = response.statusCode ?? 200
+    const append = start > 0 && status === 206
+    if (status === 206 && !append) {
+      throw new RangeMismatchError('Сервер вернул частичный ответ без запроса диапазона.')
+    }
+    const contentRangeHeader = response.headers['content-range']
+    let contentRange: ContentRange | null = null
+    if (append) {
+      contentRange = parseContentRange(
+        Array.isArray(contentRangeHeader) ? contentRangeHeader[0] : contentRangeHeader,
+      )
+      if (!contentRange || contentRange.start !== start) {
+        throw new RangeMismatchError('Сервер вернул неверный диапазон Content-Range.')
+      }
+      if (
+        contentRange.total !== null &&
+        options.expectedSize !== undefined &&
+        contentRange.total !== options.expectedSize
+      ) {
+        throw new RangeMismatchError('Размер файла на сервере не совпадает с ожидаемым.')
+      }
+    }
+    const contentLength = Number(response.headers['content-length']) || 0
+    // При 206 без content-length общий размер неизвестен — используем размер
+    // из манифеста, иначе прогресс уходит за 100%.
+    const total = append
+      ? contentLength > 0
+        ? start + contentLength
+        : (contentRange?.total ?? options.expectedSize ?? 0)
+      : contentLength || options.expectedSize || 0
+    let received = append ? start : 0
+    options.onProgress?.(received, total)
 
-  const progress = new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      void (async () => {
-        try {
-          if (control?.paused) {
-            // Пока загрузка на паузе, не даём inactivity-таймауту оборвать
-            // соединение. Поток останавливается естественным backpressure.
-            const socket = response.socket
-            socket?.setTimeout(0)
-            try {
-              await control.wait(signal)
-            } finally {
-              socket?.setTimeout(options.timeoutMs ?? SOCKET_TIMEOUT_MS)
+    const progress = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        void (async () => {
+          try {
+            if (control?.paused) {
+              // Пока загрузка на паузе, не даём inactivity-таймауту оборвать
+              // соединение. Поток останавливается естественным backpressure.
+              const socket = response.socket
+              socket?.setTimeout(0)
+              try {
+                await control.wait(signal)
+              } finally {
+                socket?.setTimeout(options.timeoutMs ?? SOCKET_TIMEOUT_MS)
+              }
             }
+            if (signal?.aborted) throw new LaunchCancelledError()
+            if (control?.cancelled) throw new DownloadCancelledError()
+            received += chunk.length
+            options.onProgress?.(received, total)
+            callback(null, chunk)
+          } catch (error) {
+            callback(error as Error)
           }
-          if (signal?.aborted) throw new LaunchCancelledError()
-          if (control?.cancelled) throw new DownloadCancelledError()
-          received += chunk.length
-          options.onProgress?.(received, total)
-          callback(null, chunk)
-        } catch (error) {
-          callback(error as Error)
-        }
-      })()
-    },
-  })
+        })()
+      },
+    })
 
-  await pipeline(response, progress, createWriteStream(temp, append ? { flags: 'a' } : undefined))
+    await pipeline(response, progress, createWriteStream(temp, append ? { flags: 'a' } : undefined))
 
-  if (options.expectedSize && received !== options.expectedSize) {
-    throw new Error(`Неверный размер: ожидался ${options.expectedSize}, получен ${received}`)
+    if (options.expectedSize && received !== options.expectedSize) {
+      throw new Error(`Неверный размер: ожидался ${options.expectedSize}, получен ${received}`)
+    }
+  } catch (error) {
+    response.destroy()
+    throw error
   }
 }
 
@@ -297,7 +425,8 @@ function openResponse(
       },
       (response) => {
         const status = response.statusCode ?? 0
-        const location = response.headers.location
+        const locationHeader = response.headers.location
+        const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader
 
         if (status >= 300 && status < 400 && location) {
           response.resume()
@@ -305,14 +434,20 @@ function openResponse(
             reject(new Error('Слишком много redirect.'))
             return
           }
-          const next = new URL(location, parsed).toString()
+          let next: string
+          try {
+            next = new URL(location, parsed).toString()
+          } catch {
+            reject(new Error('Некорректный адрес перенаправления.'))
+            return
+          }
           resolve(openResponse(next, redirects + 1, extraHeaders, signal, timeoutMs))
           return
         }
 
         if (status !== 200 && status !== 206) {
           response.resume()
-          reject(new Error(`HTTP ${status}`))
+          reject(new HttpStatusError(status))
           return
         }
 

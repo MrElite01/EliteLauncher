@@ -10,6 +10,7 @@ import { AppException } from '../utils/ipc'
 import { logger } from '../utils/logger'
 import { launchGame, type GameEventSink } from '../minecraft/launcher'
 import { readInstanceById } from './instanceScanner'
+import { isWindowsReservedName } from './fsSafe'
 
 const execFileAsync = promisify(execFile)
 const INVALID_FILE_CHARS = /[\\/:*?"<>|]/g
@@ -189,14 +190,22 @@ function psString(value: string): string {
 }
 
 function sanitizeName(raw: string): string {
-  return raw
+  const clean = raw
     .split('')
-    .filter((char) => char.charCodeAt(0) >= 32)
+    .filter((char) => {
+      const code = char.charCodeAt(0)
+      return code >= 32 && code !== 0x7f
+    })
     .join('')
     .replace(INVALID_FILE_CHARS, '_')
     .replace(/[. ]+$/g, '')
     .trim()
     .slice(0, 80)
+    .replace(/[. ]+$/g, '')
+  if (!clean || clean === '.' || clean === '..') return ''
+  // Windows не позволяет создать «CON.lnk», «NUL.lnk» и другие имена устройств.
+  if (isWindowsReservedName(clean)) return `_${clean}`
+  return clean
 }
 
 async function uniqueShortcutPath(directory: string, name: string): Promise<string> {
