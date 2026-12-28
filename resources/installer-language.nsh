@@ -1,7 +1,28 @@
 ; Сохраняем язык, выбранный в установщике, в resources\installer-language.txt.
 ; Лаунчер прочитает этот файл при первом запуске (пока ещё нет config.json)
 ; и включит тот же язык. Существующие настройки игрока не перезаписываются.
+
+; Запоминаем выбранный язык в реестре, чтобы внутренний процесс установщика,
+; запущенный через UAC для установки «для всех пользователей», не показывал
+; окно выбора языка второй раз.
+!define MUI_LANGDLL_REGISTRY_ROOT "HKCU"
+!define MUI_LANGDLL_REGISTRY_KEY "Software\EliteLauncher\Installer"
+!define MUI_LANGDLL_REGISTRY_VALUENAME "Language"
+
+!macro preInit
+  ; Внешний процесс всегда начинает с чистого состояния и показывает выбор языка.
+  ; Внутренний (elevated) процесс оставляет сохранённое значение и пропускает окно.
+  ${IfNot} ${UAC_IsInnerInstance}
+    DeleteRegValue "HKCU" "Software\EliteLauncher\Installer" "Language"
+  ${EndIf}
+!macroend
+
+!macro customInit
+  WriteRegStr "HKCU" "Software\EliteLauncher\Installer" "Language" $LANGUAGE
+!macroend
+
 !macro customInstall
+  DeleteRegValue "HKCU" "Software\EliteLauncher\Installer" "Language"
   StrCpy $0 ""
   StrCmp $LANGUAGE 1049 0 +2
     StrCpy $0 "ru"
