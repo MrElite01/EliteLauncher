@@ -1,5 +1,5 @@
-import { BrowserWindow, Notification, app } from 'electron'
-import { autoUpdater, type UpdateInfo } from 'electron-updater'
+import { BrowserWindow, Notification, app } from './tauri/runtime'
+import { autoUpdater, type UpdateInfo } from './tauri/autoUpdater'
 import { IPC } from '@shared/constants'
 import type { UpdateState } from '@shared/types/updater'
 import { getMainWindow, showMainWindow } from './window'

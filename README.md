@@ -3,7 +3,7 @@
 [![Version](https://img.shields.io/github/v/release/MrElite01/EliteLauncher?include_prereleases&label=version&color=e0a000)](https://github.com/MrElite01/EliteLauncher/releases)
 [![License](https://img.shields.io/github/license/MrElite01/EliteLauncher?color=22c55e)](https://github.com/MrElite01/EliteLauncher/blob/main/LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows-0078d4)](https://github.com/MrElite01/EliteLauncher/releases)
-[![Electron](https://img.shields.io/badge/Electron-45-47848f?logo=electron&logoColor=white)](https://www.electronjs.org/)
+[![Tauri](https://img.shields.io/badge/Tauri-2-24c8db?logo=tauri&logoColor=white)](https://tauri.app/)
 
 **Удобный лаунчер Minecraft с поддержкой скинов Ely.by.**
 
@@ -64,53 +64,43 @@ EliteLauncher — компактный Prism-подобный лаунчер д�
 ## Установка
 
 1. Откройте [Releases](https://github.com/MrElite01/EliteLauncher/releases).
-2. Скачайте `EliteLauncher-0.4.0-beta-x64.exe`.
-3. Запустите установщик и выберите папку установки.
+2. Скачайте `EliteLauncher_0.4.0-beta_x64-setup.exe`.
+3. Запустите установщик и выберите папку установки (и язык интерфейса).
 4. Запустите **EliteLauncher** с рабочего стола или из меню «Пуск».
 
-Установка не требует прав администратора. Лаунчер можно установить и для текущего пользователя.
+Установка не требует прав администратора. Лаунчер можно установить и для текущего пользователя. Если ранее была установлена Electron-версия, установщик сам перенесёт её в прежнюю папку и удалит старые файлы; настройки, аккаунты и версии сохранятся.
 
 ## Запуск из исходников
 
-Требования: **Node.js 20.19+**, npm.
+Требования: **Node.js 20.19+**, npm, **Rust** (stable) и компоненты сборки MSVC. На Windows 10/11 WebView2 уже установлен; установщик умеет доустановить его при необходимости.
 
 ```bash
 npm install
 npm run dev
 ```
 
-Production-сборка:
-
-```bash
-npm run build
-npm run start
-```
-
-Установщик Windows:
+Сборка production-версии и установщика Windows:
 
 ```bash
 npm run build:win
 ```
+
+Готовый установщик появится в `src-tauri\target\release\bundle\nsis\EliteLauncher_0.4.0-beta_x64-setup.exe`, а собранный `EliteLauncher.exe` — в `src-tauri\target\release\`. Отдельные шаги сборки: `npm run build:web` (интерфейс), `npm run build:backend` (бэкенд и runtime-ресурсы), `npm run build` (typecheck + web + backend).
+
+Установщик поддерживает тихую установку: `EliteLauncher_0.4.0-beta_x64-setup.exe /S /D=D:\EliteLauncher` (параметр `/D=` должен идти последним).
 
 ### Подпись Windows-сборки
 
-Windows SmartScreen и антивирусы доверяют только подписанным файлам. Установщик и `EliteLauncher.exe` подписываются автоматически, если перед сборкой заданы переменные окружения с действующим сертификатом подписи кода (Code Signing EKU `1.3.6.1.5.5.7.3.3`):
+Windows SmartScreen и антивирусы доверяют только подписанным файлам. Tauri подписывает установщик и `EliteLauncher.exe` сертификатом Code Signing (EKU `1.3.6.1.5.5.7.3.3`) через настройки `bundle.windows` в `src-tauri/tauri.conf.json` (`certificateThumbprint`, `digestAlgorithm`, `timestampUrl` или `signCommand`). Без сертификата сборка остаётся неподписанной: при первом скачивании SmartScreen может показать предупреждение «Неизвестный издатель», а некоторые антивирусы — ложное срабатывание. Самоподписанный сертификат эту проблему не решает — нужен сертификат публичного удостоверяющего центра (или Azure Trusted Signing).
 
-```powershell
-$env:WIN_CSC_LINK = "C:\path\to\certificate.pfx"   # или base64-строка .pfx
-$env:WIN_CSC_KEY_PASSWORD = "пароль от сертификата"
-npm run build:win
-```
-
-Используются подпись SHA-256 и метка времени DigiCert (`win.signtoolOptions` в `electron-builder.yml`). Без сертификата сборка остаётся неподписанной: при первом скачивании SmartScreen может показать предупреждение «Неизвестный издатель», а некоторые антивирусы — ложное срабатывание. Самоподписанный сертификат эту проблему не решает — нужен сертификат публичного удостоверяющего центра (или Azure Trusted Signing).
-
-Для open-source сборок в GitHub Actions настроена бесплатная подпись через SignPath Foundation: workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) собирает установщик, загружает его как artifact и отправляет запрос на подпись в SignPath (когда в настройках репозитория заданы `SIGNPATH_*`). Условия описаны в разделе [Политика подписи кода](#политика-подписи-кода-code-signing-policy).
+Для open-source сборок в GitHub Actions предусмотрена бесплатная подпись через SignPath Foundation: workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) собирает установщик, загружает его как artifact и отправляет запрос на подпись в SignPath (когда в настройках репозитория заданы `SIGNPATH_*`). Условия описаны в разделе [Политика подписи кода](#политика-подписи-кода-code-signing-policy).
 
 Проверки:
 
 ```bash
 npm run typecheck
 npm run lint
+npm run format:check
 ```
 
 ## Политика подписи кода (Code signing policy)
@@ -123,11 +113,12 @@ npm run lint
 
 ## Технологии
 
-- **Electron** + **React 18** + **TypeScript**
-- **Tailwind CSS** для интерфейса
+- **Tauri 2** (Rust) + **React 18** + **TypeScript**
+- **Node.js sidecar** для бэкенда (загрузка Minecraft, моды, аккаунты)
+- **WebView2** для интерфейса
+- **Tailwind CSS** для оформления
 - **Zustand** для состояния
-- **electron-store** для настроек
-- **electron-updater** для автообновлений
+- Собственное JSON-хранилище настроек и встроенный автообновлятор через GitHub Releases
 - **Modrinth API** для каталога модов
 - **BMCLAPI / Mojang** для загрузки Minecraft
 
@@ -138,7 +129,7 @@ npm run lint
 - Аккаунты: `%APPDATA%\EliteLauncher\accounts.json`
 - Скины: `%APPDATA%\EliteLauncher\skins`
 - Java: `%APPDATA%\EliteLauncher\java`
-- Логи: `%APPDATA%\EliteLauncher\logs\launcher.log`
+- Логи: `%APPDATA%\EliteLauncher\logs\launcher.log` и `%APPDATA%\EliteLauncher\logs\backend.log`
 
 ## Статус
 

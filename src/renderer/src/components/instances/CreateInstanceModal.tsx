@@ -508,8 +508,11 @@ export function CreateInstanceModal() {
                 setError(t('create.importNotZip'))
                 return
               }
-              setImportPath(ipc.instances.pathForFile(file))
               setError(null)
+              void ipc.instances
+                .pathForFile(file)
+                .then((path) => setImportPath(path))
+                .catch((cause) => setError(describeError(cause, t)))
             }}
             className={cn(
               'flex flex-col items-center justify-center gap-2 rounded border border-dashed px-4 py-7 text-center transition-colors',

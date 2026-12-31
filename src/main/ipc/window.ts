@@ -1,10 +1,10 @@
-import { BrowserWindow } from 'electron'
+import { BrowserWindow, type IpcMainInvokeEvent } from '../tauri/runtime'
 import { IPC } from '@shared/constants'
 import { getSettings } from '../store/settings'
 import { isTrayAvailable } from '../tray'
 import { AppException, registerHandler } from '../utils/ipc'
 
-function getWindow(event: Electron.IpcMainInvokeEvent): BrowserWindow {
+function getWindow(event: IpcMainInvokeEvent): BrowserWindow {
   const window = BrowserWindow.fromWebContents(event.sender)
   if (!window || window.isDestroyed()) {
     throw new AppException('WINDOW_FAILED', 'Окно приложения недоступно.')

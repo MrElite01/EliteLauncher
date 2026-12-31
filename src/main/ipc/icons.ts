@@ -1,4 +1,4 @@
-import { BrowserWindow } from 'electron'
+import { BrowserWindow } from '../tauri/runtime'
 import { IPC } from '@shared/constants'
 import { DEFAULT_SETTINGS } from '@shared/types/settings'
 import { listInstances, updateInstance } from '../instances/instanceScanner'

@@ -1,4 +1,4 @@
-import { app, dialog } from 'electron'
+import { app, dialog } from '../tauri/runtime'
 import archiver from 'archiver'
 import { createWriteStream } from 'node:fs'
 import fs from 'node:fs/promises'

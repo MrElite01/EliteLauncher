@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { app } from 'electron'
+import { app } from '../tauri/runtime'
 import type { DownloadMirror, JavaDetectionResult, JavaRuntimeInfo } from '@shared/types/minecraft'
 import { getSettings } from '../store/settings'
 import { AppException } from '../utils/ipc'

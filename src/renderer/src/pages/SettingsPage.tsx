@@ -1131,8 +1131,8 @@ export default function SettingsPage() {
 
               <div className="grid grid-cols-2 gap-1.5 px-3.5 py-3">
                 {[
-                  { label: 'Electron', value: info?.electron },
-                  { label: 'Chromium', value: info?.chrome },
+                  { label: 'Tauri', value: info?.tauri },
+                  { label: 'WebView2', value: info?.webview },
                   { label: 'Node', value: info?.node },
                   { label: 'Platform', value: info?.arch },
                 ].map((item) => (

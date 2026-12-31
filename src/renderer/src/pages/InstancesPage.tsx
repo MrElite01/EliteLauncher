@@ -308,7 +308,7 @@ export function InstancesPage() {
     try {
       // Карты (папки миров и ZIP с level.dat) добавляем сразу в saves.
       let remaining = dropped
-      const droppedPaths = dropped.map((file) => ipc.instances.pathForFile(file))
+      const droppedPaths = await Promise.all(dropped.map((file) => ipc.instances.pathForFile(file)))
       if (droppedPaths.some(Boolean)) {
         const classified = await ipc.instances.worldsClassify(droppedPaths).catch(() => null)
         if (classified && classified.worlds.length > 0) {
@@ -329,7 +329,7 @@ export function InstancesPage() {
             )
           }
           const worldPaths = new Set(classified.worlds)
-          remaining = dropped.filter((file) => !worldPaths.has(ipc.instances.pathForFile(file)))
+          remaining = dropped.filter((_file, index) => !worldPaths.has(droppedPaths[index] ?? ''))
           if (remaining.length === 0) {
             finishJob()
             return

@@ -160,7 +160,7 @@ export interface LauncherApi {
     openContentFolder: (instanceId: string, kind: ContentKind) => Promise<IpcResult<void>>
     openFolder: (instanceId?: string) => Promise<IpcResult<void>>
     pickImportArchive: () => Promise<IpcResult<string | null>>
-    pathForFile: (file: File) => string
+    pathForFile: (file: File) => Promise<string>
     importArchive: (filePath: string) => Promise<IpcResult<Instance>>
     importArchiveFile: (file: File) => Promise<IpcResult<Instance>>
     exportArchive: (instanceId: string) => Promise<IpcResult<string | null>>

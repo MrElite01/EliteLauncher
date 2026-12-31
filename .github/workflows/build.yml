@@ -22,21 +22,24 @@ jobs:
           node-version: 24
           cache: npm
 
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
       - name: Install dependencies
         run: npm ci
 
-      - name: Download Electron binary
-        run: node node_modules/electron/install.js
-
       - name: Build Windows installer
-        run: npm run build:win -- --publish never
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run build:win
 
       - name: Show installer metadata
         shell: pwsh
         run: |
-          Get-ChildItem dist -Filter 'EliteLauncher-*-x64.exe' | ForEach-Object {
+          Get-ChildItem src-tauri/target/release/bundle/nsis -Filter 'EliteLauncher_*-setup.exe' | ForEach-Object {
             $info = $_.VersionInfo
             Write-Host "$($_.Name) | ProductVersion=$($info.ProductVersion) | FileVersion=$($info.FileVersion) | $($_.Length) bytes"
           }
@@ -46,7 +49,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: EliteLauncher-unsigned
-          path: dist/EliteLauncher-*-x64.exe
+          path: src-tauri/target/release/bundle/nsis/EliteLauncher_*-setup.exe
           if-no-files-found: error
 
       # Подпись через SignPath Foundation (бесплатно для open-source).
@@ -71,5 +74,5 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: EliteLauncher-signed
-          path: dist-signed/EliteLauncher-*-x64.exe
+          path: dist-signed/**/*.exe
           if-no-files-found: error

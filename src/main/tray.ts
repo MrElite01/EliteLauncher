@@ -1,4 +1,4 @@
-import { Menu, Tray, app, nativeImage } from 'electron'
+import { Menu, Tray, app } from './tauri/runtime'
 import path from 'node:path'
 import { APP_NAME, type Language } from '@shared/constants'
 import { markQuitting } from './app-state'
@@ -97,11 +97,8 @@ export function createTray(): void {
 
   try {
     const iconPath = path.join(getResourcesPath(), 'tray.png')
-    const image = nativeImage.createFromPath(iconPath)
-    tray = new Tray(
-      image.isEmpty() ? nativeImage.createEmpty() : image.resize({ width: 16, height: 16 }),
-      TRAY_GUID,
-    )
+    // Иконку читает, масштабирует до 16×16 и регистрирует в трее нативная оболочка.
+    tray = new Tray(iconPath, TRAY_GUID)
     tray.setToolTip(APP_NAME)
     tray.setContextMenu(buildMenu())
     tray.on('click', toggleMainWindow)

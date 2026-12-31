@@ -1,3 +1,4 @@
+import './bridge'
 import type { AppError, IpcResult } from '@shared/ipc'
 
 export class LauncherError extends Error {

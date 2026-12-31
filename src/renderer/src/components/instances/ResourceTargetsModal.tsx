@@ -114,17 +114,24 @@ export function ResourceTargetsModal({
     [instances],
   )
 
-  const resourcePaths = useMemo(
-    () =>
-      files.map((file) => {
-        try {
-          return normalizePath(ipc.instances.pathForFile(file))
-        } catch {
-          return ''
-        }
-      }),
-    [files],
-  )
+  const [resourcePaths, setResourcePaths] = useState<string[]>(() => files.map(() => ''))
+  useEffect(() => {
+    let cancelled = false
+    setResourcePaths(files.map(() => ''))
+    void Promise.all(
+      files.map((file) =>
+        ipc.instances
+          .pathForFile(file)
+          .then(normalizePath)
+          .catch(() => ''),
+      ),
+    ).then((paths) => {
+      if (!cancelled) setResourcePaths(paths)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [files])
   const resourceNames = useMemo(() => files.map((file) => file.name.trim().toLowerCase()), [files])
 
   const filesKey = files.map((file) => `${file.name}:${file.size}:${file.lastModified}`).join('|')

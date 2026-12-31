@@ -1,4 +1,4 @@
-import { BrowserWindow } from 'electron'
+import { BrowserWindow } from '../tauri/runtime'
 import { IPC } from '@shared/constants'
 import type { BuildProgress, BuildProgressStage } from '@shared/types/instance'
 import type { DownloadControl } from '../minecraft/downloadControl'

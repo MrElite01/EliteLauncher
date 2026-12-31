@@ -1,7 +1,7 @@
-import { app } from 'electron'
-import Store from 'electron-store'
 import fs from 'node:fs'
 import path from 'node:path'
+import { hostInfo } from '../tauri/host'
+import { JsonStore } from '../tauri/jsonStore'
 import type {
   ModInstallProgress,
   PendingResourceDownload,
@@ -15,7 +15,7 @@ interface PendingSchema {
 
 const FLUSH_DELAY_MS = 1500
 
-let store: Store<PendingSchema> | null = null
+let store: JsonStore<PendingSchema> | null = null
 let flushTimer: NodeJS.Timeout | null = null
 const items = new Map<string, PendingResourceDownload>()
 
@@ -110,7 +110,7 @@ export function flushPendingDownloads(): void {
 }
 
 function pendingFilePath(): string {
-  return path.join(app.getPath('userData'), 'downloads.json')
+  return path.join(hostInfo.userData, 'downloads.json')
 }
 
 function scheduleFlush(): void {
@@ -126,15 +126,15 @@ function downloadKey(instanceId: string, projectId: string): string {
   return `${instanceId}\u0000${projectId}`
 }
 
-function ensureLoaded(): Store<PendingSchema> | null {
+function ensureLoaded(): JsonStore<PendingSchema> | null {
   if (store) return store
   try {
     stripBomFromFile()
-    store = new Store<PendingSchema>({
+    store = new JsonStore<PendingSchema>({
       name: 'downloads',
       defaults: { items: [] },
       // Повреждённый или нечитаемый файл не должен навсегда ломать сохранение:
-      // electron-store начнёт с пустого списка и перезапишет его при следующей
+      // хранилище начнёт с пустого списка и перезапишет его при следующей
       // записи.
       clearInvalidConfig: true,
     })
@@ -148,7 +148,7 @@ function ensureLoaded(): Store<PendingSchema> | null {
   } catch (error) {
     logger.warn('Файл фоновых загрузок повреждён, начинаем с пустого списка', error)
     try {
-      store = new Store<PendingSchema>({
+      store = new JsonStore<PendingSchema>({
         name: 'downloads',
         defaults: { items: [] },
         clearInvalidConfig: true,
@@ -163,14 +163,14 @@ function ensureLoaded(): Store<PendingSchema> | null {
 /** Некоторые внешние редакторы сохраняют JSON с BOM — убираем его до чтения. */
 function stripBomFromFile(): void {
   try {
-    const file = path.join(app.getPath('userData'), 'downloads.json')
+    const file = path.join(hostInfo.userData, 'downloads.json')
     const raw = fs.readFileSync(file, 'utf8')
     if (raw.charCodeAt(0) === 0xfeff) {
       fs.writeFileSync(file, raw.slice(1), 'utf8')
       logger.info('Из downloads.json удалён BOM')
     }
   } catch {
-    // Файла ещё нет — electron-store создаст его сам.
+    // Файла ещё нет — хранилище создаст его само.
   }
 }
 

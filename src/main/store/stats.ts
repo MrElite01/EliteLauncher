@@ -1,4 +1,4 @@
-import { app } from 'electron'
+import { app } from '../tauri/runtime'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'

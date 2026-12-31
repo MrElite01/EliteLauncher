@@ -1,4 +1,4 @@
-import { shell } from 'electron'
+import { shell } from '../tauri/runtime'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'

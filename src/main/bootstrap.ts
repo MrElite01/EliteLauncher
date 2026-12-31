@@ -1,10 +1,7 @@
-import { app } from 'electron'
-import path from 'node:path'
-import { APP_NAME } from '@shared/constants'
-
 /**
- * Имя и userData нужно выставить до создания electron-store.
- * Иначе настройки могут остаться в папке старого Aurora Launcher.
+ * Имя приложения и каталог userData (%APPDATA%/EliteLauncher) задаются
+ * нативной оболочкой Tauri до запуска Node-ядра (см. hostInfo в tauri/host.ts).
+ * Модуль оставлен точкой расширения для настроек, которые должны примениться
+ * до создания хранилищ.
  */
-app.setName(APP_NAME)
-app.setPath('userData', path.join(app.getPath('appData'), APP_NAME))
+export {}

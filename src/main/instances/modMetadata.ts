@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import zlib from 'node:zlib'
-import { nativeImage } from 'electron'
+import { thumbnailFromBase64 } from '../tauri/images'
 import type { ContentKind, DetectedKind, LoaderType } from '@shared/types/instance'
 
 export interface ZipEntryInfo {
@@ -305,7 +305,7 @@ async function inspectContentIcon(filePath: string, kind: ContentKind): Promise<
     if (!entryName) continue
     const data = await readZipEntryBytes(filePath, entryName, 1_500_000)
     if (!data || data.length === 0) continue
-    const url = imageDataUrl(data, entryName)
+    const url = await imageDataUrl(data, entryName)
     if (url) return url
   }
   return null
@@ -325,9 +325,12 @@ function iconPathFromValue(value: unknown): string | undefined {
   return options[0]?.[1].trim()
 }
 
-function imageDataUrl(data: Buffer, entryName: string): string | null {
-  const image = nativeImage.createFromBuffer(data)
-  if (image.isEmpty()) {
+async function imageDataUrl(data: Buffer, entryName: string): Promise<string | null> {
+  const maxSide = 64
+  const thumbnail = await thumbnailFromBase64(data.toString('base64'), { maxSide }).catch(
+    () => null,
+  )
+  if (!thumbnail?.ok || !thumbnail.pngBase64) {
     if (data.length > 128_000) return null
     const extension = path.extname(entryName).toLowerCase()
     const mime =
@@ -341,18 +344,7 @@ function imageDataUrl(data: Buffer, entryName: string): string | null {
     return `data:${mime};base64,${data.toString('base64')}`
   }
 
-  const { width, height } = image.getSize()
-  const maxSide = 64
-  const scale = Math.min(1, maxSide / Math.max(width, height, 1))
-  const resized =
-    scale < 1
-      ? image.resize({
-          width: Math.max(1, Math.round(width * scale)),
-          height: Math.max(1, Math.round(height * scale)),
-        })
-      : image
-  const png = (resized.isEmpty() ? image : resized).toPNG()
-  return png.length > 0 ? `data:image/png;base64,${png.toString('base64')}` : null
+  return `data:image/png;base64,${thumbnail.pngBase64}`
 }
 
 export function matchVersionRange(

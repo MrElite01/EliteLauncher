@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { shell } from 'electron'
+import { shell } from '../tauri/runtime'
 import type {
   ContentKind,
   Instance,

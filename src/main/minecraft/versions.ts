@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { app } from 'electron'
+import { app } from '../tauri/runtime'
 import type {
   DownloadMirror,
   MinecraftVersionCategory,

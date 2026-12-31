@@ -1,4 +1,12 @@
-import { BrowserWindow, app, dialog, nativeTheme, shell } from 'electron'
+import {
+  BrowserWindow,
+  app,
+  dialog,
+  nativeTheme,
+  shell,
+  type OpenDialogOptions,
+} from '../tauri/runtime'
+import { hostInfo } from '../tauri/host'
 import { IPC } from '@shared/constants'
 import type { AppSettings } from '@shared/types/settings'
 import { ensureDirectory } from '../paths'
@@ -75,7 +83,7 @@ export function registerSettingsHandlers(): void {
     IPC.settings.chooseInstancesDirectory,
     async (event) => {
       const parent = BrowserWindow.fromWebContents(event.sender)
-      const options: Electron.OpenDialogOptions = {
+      const options: OpenDialogOptions = {
         title: 'Выберите папку для версий',
         properties: ['openDirectory', 'createDirectory'],
         buttonLabel: 'Выбрать папку',
@@ -102,7 +110,7 @@ export function registerSettingsHandlers(): void {
     async (event) => {
       const parent = BrowserWindow.fromWebContents(event.sender)
       const settings = getSettings()
-      const options: Electron.OpenDialogOptions = {
+      const options: OpenDialogOptions = {
         title: 'Выберите java.exe',
         defaultPath: settings.javaPath || undefined,
         properties: ['openFile'],
@@ -146,7 +154,7 @@ function applySideEffects(settings: AppSettings, previous: AppSettings): void {
   if (app.isPackaged && settings.launchAtLogin !== previous.launchAtLogin) {
     app.setLoginItemSettings({
       openAtLogin: settings.launchAtLogin,
-      path: process.execPath,
+      path: hostInfo.exePath,
     })
   }
 

@@ -6,3 +6,8 @@ dist/
 Thumbs.db
 .env
 .env.local
+src-tauri/target/
+src-tauri/gen/
+src-tauri/resources/backend/node.exe
+src-tauri/resources/backend/backend.cjs
+src-tauri/resources/resources/

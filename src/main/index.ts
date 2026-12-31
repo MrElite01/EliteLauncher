@@ -1,5 +1,5 @@
 import './bootstrap'
-import { BrowserWindow, app, nativeTheme } from 'electron'
+import { BrowserWindow, app, nativeTheme } from './tauri/runtime'
 import { APP_ID } from '@shared/constants'
 import { isGameRunning, markQuitting } from './app-state'
 import { registerIpcHandlers } from './ipc'
@@ -15,9 +15,10 @@ import { logger } from './utils/logger'
 import { setupUpdater, stopUpdater } from './updater'
 import { createMainWindow, showMainWindow } from './window'
 import { launchFromShortcut, parseShortcutLaunchArgs } from './instances/shortcut'
+import { hostInfo, startHostBridge } from './tauri/host'
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
-const initialShortcut = parseShortcutLaunchArgs(process.argv)
+const initialShortcut = parseShortcutLaunchArgs(hostInfo.argv)
 
 if (!hasSingleInstanceLock) {
   app.quit()
@@ -52,6 +53,10 @@ if (!hasSingleInstanceLock) {
       // чтобы оно открывалось без ожидания сети.
       warmVersionManifest(settings.downloadMirror)
 
+      // Ядро готово принимать вызовы renderer; события оболочки, пришедшие
+      // во время старта (например, frontend_ready), обработаются сейчас.
+      startHostBridge()
+
       if (initialShortcut) {
         const start = (): void => {
           void launchFromShortcut(initialShortcut)
@@ -74,7 +79,8 @@ if (!hasSingleInstanceLock) {
       })
 
       logger.info(`EliteLauncher ${app.getVersion()} запущен`, {
-        electron: process.versions.electron,
+        tauri: hostInfo.tauriVersion,
+        webview: hostInfo.webviewVersion,
         platform: process.platform,
         packaged: app.isPackaged,
       })
@@ -129,12 +135,12 @@ if (!hasSingleInstanceLock) {
     try {
       flushPendingDownloads()
     } catch {
-      // На этапе выхода Electron может быть уже недоступен.
+      // На этапе выхода оболочка может быть уже недоступна.
     }
     try {
       destroyTray()
     } catch {
-      // На этапе выхода Electron может быть уже недоступен.
+      // На этапе выхода оболочка может быть уже недоступна.
     }
   })
 

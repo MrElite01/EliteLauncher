@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
-import { app } from 'electron'
+import { app } from '../tauri/runtime'
 import type {
   GameCrashInfo,
   GameExitInfo,

@@ -1,8 +1,6 @@
-import { BrowserWindow, app, screen } from 'electron'
-import path from 'node:path'
+import { BrowserWindow, app } from './tauri/runtime'
 import { APP_NAME, DEFAULT_WINDOW, IPC, type AppView } from '@shared/constants'
 import { isGameRunning, isQuitting, markQuitting } from './app-state'
-import { getResourcesPath } from './paths'
 import { getWindowState, saveWindowState } from './store/settings'
 import { isTrayAvailable } from './tray'
 import { logger } from './utils/logger'
@@ -20,8 +18,10 @@ export function createMainWindow(): BrowserWindow {
   if (mainWindow && !mainWindow.isDestroyed()) return mainWindow
 
   const state = getWindowState()
-  const bounds = ensureVisible(state)
+  const bounds = { width: state.width, height: state.height, x: state.x, y: state.y }
 
+  // Само окно, его геометрию и безопасность создаёт нативная оболочка (Rust)
+  // до запуска ядра; здесь только подписываемся на его события.
   const window = new BrowserWindow({
     ...bounds,
     minWidth: DEFAULT_WINDOW.minWidth,
@@ -30,21 +30,10 @@ export function createMainWindow(): BrowserWindow {
     frame: false,
     title: APP_NAME,
     backgroundColor: '#1a1a1a',
-    icon: path.join(getResourcesPath(), 'icon.png'),
     autoHideMenuBar: true,
-    webPreferences: {
-      preload: path.join(__dirname, '../preload/index.js'),
-      contextIsolation: true,
-      sandbox: true,
-      nodeIntegration: false,
-      webSecurity: true,
-      spellcheck: false,
-      devTools: !app.isPackaged,
-    },
   })
 
   mainWindow = window
-  window.setMenu(null)
 
   let revealed = false
   let showFallbackTimer: NodeJS.Timeout | null = null
@@ -63,22 +52,10 @@ export function createMainWindow(): BrowserWindow {
     }
   }
 
-  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
-    void window.loadURL(process.env.ELECTRON_RENDERER_URL).catch((error: unknown) => {
-      logger.error('Не удалось загрузить renderer по dev-URL', error)
-      revealWindow('load-error')
-    })
-  } else {
-    void window.loadFile(path.join(__dirname, '../renderer/index.html')).catch((error: unknown) => {
-      logger.error('Не удалось загрузить renderer', error)
-      revealWindow('load-error')
-    })
-  }
-
   window.once('ready-to-show', () => revealWindow('ready-to-show'))
 
-  // Если renderer упал/не загрузился, ready-to-show может не прийти никогда —
-  // показываем окно, чтобы пользователь не остался без интерфейса.
+  // Если renderer не загрузился и ready-to-show не пришёл — показываем окно
+  // принудительно, чтобы пользователь не остался без интерфейса.
   showFallbackTimer = setTimeout(() => revealWindow('timeout'), SHOW_FALLBACK_TIMEOUT_MS)
 
   window.on('maximize', () => {
@@ -120,19 +97,6 @@ export function createMainWindow(): BrowserWindow {
     }
     mainWindow = null
   })
-
-  window.webContents.on('did-fail-load', (_event, code, description, validatedUrl, isMainFrame) => {
-    if (!isMainFrame || code === -3) return
-    logger.error(`Не удалось загрузить renderer: ${code} ${description}`, validatedUrl)
-    revealWindow(`did-fail-load ${code}`)
-  })
-
-  window.webContents.on('render-process-gone', (_event, details) => {
-    logger.error('Процесс renderer завершился аварийно', details)
-    revealWindow(`render-process-gone ${details.reason}`)
-  })
-
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
 
   return window
 }
@@ -197,27 +161,4 @@ function persistWindowState(window: BrowserWindow): void {
     height: bounds.height,
     maximized: window.isMaximized(),
   })
-}
-
-/** Если сохранённое окно оказалось за пределами всех мониторов — сбрасываем позицию. */
-function ensureVisible(state: { x?: number; y?: number; width: number; height: number }): {
-  x?: number
-  y?: number
-  width: number
-  height: number
-} {
-  const fallback = { width: state.width, height: state.height }
-  if (state.x === undefined || state.y === undefined) return fallback
-
-  const isVisible = screen.getAllDisplays().some((display) => {
-    const area = display.workArea
-    return (
-      state.x! < area.x + area.width &&
-      state.x! + state.width > area.x &&
-      state.y! < area.y + area.height &&
-      state.y! + state.height > area.y
-    )
-  })
-
-  return isVisible ? { x: state.x, y: state.y, width: state.width, height: state.height } : fallback
 }

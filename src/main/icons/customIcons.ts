@@ -1,7 +1,9 @@
-import { BrowserWindow, app, dialog, nativeImage } from 'electron'
+import { BrowserWindow, dialog } from '../tauri/runtime'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { CUSTOM_ICON_PREFIX, type CustomIcon } from '@shared/types/icon'
+import { hostInfo } from '../tauri/host'
+import { thumbnailFromPath } from '../tauri/images'
 import { AppException } from '../utils/ipc'
 
 const ICONS_DIR = 'custom-icons'
@@ -21,7 +23,7 @@ function withMetaLock<T>(task: () => Promise<T>): Promise<T> {
 }
 
 function iconsDirectory(): string {
-  return path.join(app.getPath('userData'), ICONS_DIR)
+  return path.join(hostInfo.userData, ICONS_DIR)
 }
 
 async function ensureDirectory(): Promise<string> {
@@ -129,24 +131,13 @@ export async function addCustomIcon(): Promise<CustomIcon | null> {
     throw new AppException('VALIDATION_FAILED', 'Файл значка больше 20 МБ.')
   }
 
-  const image = nativeImage.createFromPath(file)
-  if (image.isEmpty()) {
+  // Декодирование и уменьшение до MAX_SIDE по большей стороне делает нативная оболочка.
+  const thumbnail = await thumbnailFromPath(file, { maxSide: MAX_SIDE }).catch(() => null)
+  if (!thumbnail?.ok || !thumbnail.pngBase64) {
     throw new AppException('VALIDATION_FAILED', 'Не удалось распознать изображение.')
   }
 
-  const size = image.getSize()
-  const largest = Math.max(size.width, size.height)
-  const scale = largest > MAX_SIDE ? MAX_SIDE / largest : 1
-  const resized =
-    scale < 1
-      ? image.resize({
-          width: Math.max(1, Math.round(size.width * scale)),
-          height: Math.max(1, Math.round(size.height * scale)),
-          quality: 'best',
-        })
-      : image
-
-  const png = resized.toPNG()
+  const png = Buffer.from(thumbnail.pngBase64, 'base64')
   if (!png.length) {
     throw new AppException('VALIDATION_FAILED', 'Не удалось преобразовать изображение.')
   }

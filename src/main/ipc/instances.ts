@@ -1,4 +1,4 @@
-import { BrowserWindow, dialog, shell } from 'electron'
+import { BrowserWindow, dialog, shell, type OpenDialogOptions } from '../tauri/runtime'
 import { IPC } from '@shared/constants'
 import {
   LOADER_TYPES,
@@ -315,7 +315,7 @@ export function registerInstancesHandlers(): void {
     IPC.instances.chooseShortcutFolder,
     async (event) => {
       const parent = BrowserWindow.fromWebContents(event.sender)
-      const options: Electron.OpenDialogOptions = {
+      const options: OpenDialogOptions = {
         title: 'Куда сохранить ярлык',
         properties: ['openDirectory', 'createDirectory'],
         buttonLabel: 'Выбрать папку',
@@ -455,7 +455,7 @@ export function registerInstancesHandlers(): void {
     IPC.instances.worldsPickArchives,
     async (event) => {
       const parent = BrowserWindow.fromWebContents(event.sender)
-      const options: Electron.OpenDialogOptions = {
+      const options: OpenDialogOptions = {
         title: 'Выберите архив карты (ZIP)',
         properties: ['openFile', 'multiSelections'],
         filters: [{ name: 'Архивы карт', extensions: ['zip'] }],
@@ -472,7 +472,7 @@ export function registerInstancesHandlers(): void {
     IPC.instances.worldsPickFolders,
     async (event) => {
       const parent = BrowserWindow.fromWebContents(event.sender)
-      const options: Electron.OpenDialogOptions = {
+      const options: OpenDialogOptions = {
         title: 'Выберите папку мира',
         properties: ['openDirectory', 'multiSelections'],
       }

@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { BrowserWindow, app, dialog } from 'electron'
+import { BrowserWindow, app, dialog } from '../tauri/runtime'
+import { hostInfo } from '../tauri/host'
 import { IPC } from '@shared/constants'
 import type { CreateShortcutInput } from '@shared/types/instance'
 import { AppException } from '../utils/ipc'
@@ -89,7 +90,7 @@ export async function createInstanceShortcut(input: CreateShortcutInput): Promis
   const directory = input.directory?.trim() || app.getPath('desktop')
   await fs.mkdir(directory, { recursive: true })
   const target = await uniqueShortcutPath(directory, name)
-  const exePath = process.execPath
+  const exePath = hostInfo.exePath
   const iconLocation = await resolveShortcutIcon(input.iconDataUrl, exePath)
   const argumentsLine = buildShortcutArguments(input)
   const script = [

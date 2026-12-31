@@ -1,6 +1,5 @@
-import { ipcMain, type IpcMainInvokeEvent, type WebFrameMain } from 'electron'
-import path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { ipcMain, type IpcMainInvokeEvent } from '../tauri/runtime'
+import { hostInfo } from '../tauri/host'
 import type { AppError, AppErrorCode, IpcResult } from '@shared/ipc'
 import { logger } from './logger'
 
@@ -37,55 +36,28 @@ function toAppError(error: unknown, fallbackCode: AppErrorCode): AppError {
 }
 
 /**
- * Проверяем, что URL принадлежит нашему renderer:
- * - в dev-режиме сравниваем точный origin ELECTRON_RENDERER_URL (а не префикс
- *   строки, иначе `http://localhost:5173@evil.com` обошёл бы проверку);
- * - в собранной версии — точный file-URL собранного index.html.
+ * Проверяем, что URL принадлежит нашему renderer: сравниваем точный origin
+ * (в dev — http://localhost:5173, в собранной версии — http://tauri.localhost).
  */
 export function isTrustedRendererUrl(rawUrl: string): boolean {
   if (!rawUrl) return false
 
   try {
     const target = new URL(rawUrl)
-    const devUrl = process.env.ELECTRON_RENDERER_URL
-
-    if (devUrl) {
-      const allowed = new URL(devUrl)
-      if (allowed.protocol !== 'http:' && allowed.protocol !== 'https:') return false
-      return target.protocol === allowed.protocol && target.origin === allowed.origin
-    }
-
-    if (target.protocol !== 'file:') return false
-    const allowed = new URL(
-      pathToFileURL(path.join(__dirname, '../renderer/index.html')).toString(),
-    )
-    return (
-      target.host === allowed.host &&
-      target.pathname === allowed.pathname &&
-      target.search === allowed.search
-    )
+    const allowed = new URL(hostInfo.rendererUrl)
+    return target.origin === allowed.origin
   } catch {
     return false
   }
 }
 
-function isMainFrame(frame: WebFrameMain, sender: IpcMainInvokeEvent['sender']): boolean {
-  if (frame.parent !== null) return false
-  const main = sender.mainFrame
-  if (!main) return false
-  if (frame === main) return true
-  return frame.processId === main.processId && frame.routingId === main.routingId
-}
-
 /**
- * Проверяем, что вызов пришёл из нашего renderer (главного фрейма), а не из
- * встроенного iframe/webview или сторонней страницы. Дополнительная линия
- * защиты поверх contextIsolation.
+ * Проверяем, что вызов пришёл из нашего renderer. Главный фрейм гарантирует
+ * Rust-оболочка: invoke-команды доступны только окну с меткой `main`.
  */
 function isTrustedSender(event: IpcMainInvokeEvent): boolean {
   const frame = event.senderFrame
   if (!frame) return false
-  if (!isMainFrame(frame, event.sender)) return false
   return isTrustedRendererUrl(frame.url)
 }
 

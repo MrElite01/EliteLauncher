@@ -1,7 +1,8 @@
-import { clipboard, ClipboardItem, nativeImage, shell } from 'electron'
+import { shell } from '../tauri/runtime'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { InstanceScreenshot } from '@shared/types/instance'
+import { copyImageToClipboard, thumbnailFromPath } from '../tauri/images'
 import { AppException } from '../utils/ipc'
 import { minecraftDirectory } from './worlds'
 
@@ -56,15 +57,12 @@ export async function listScreenshots(instanceId: string): Promise<InstanceScree
     const cached = thumbCache.get(key)
     let entry = cached
     if (!entry) {
-      const image = nativeImage.createFromPath(file.full)
-      if (image.isEmpty()) continue
-      const size = image.getSize()
-      const resized =
-        size.width > THUMB_WIDTH ? image.resize({ width: THUMB_WIDTH, quality: 'good' }) : image
+      const thumbnail = await thumbnailFromPath(file.full, { width: THUMB_WIDTH }).catch(() => null)
+      if (!thumbnail?.ok || !thumbnail.pngBase64) continue
       entry = {
-        thumb: resized.toDataURL(),
-        width: size.width,
-        height: size.height,
+        thumb: `data:image/png;base64,${thumbnail.pngBase64}`,
+        width: thumbnail.width,
+        height: thumbnail.height,
       }
       if (thumbCache.size > 300) thumbCache.clear()
       thumbCache.set(key, entry)
@@ -93,10 +91,16 @@ export async function removeScreenshot(
 
 /** Копирует снимок в буфер обмена как изображение. */
 export async function copyScreenshot(instanceId: string, rawName: unknown): Promise<void> {
-  const image = nativeImage.createFromPath(screenshotPath(instanceId, safeName(rawName)))
-  if (image.isEmpty()) throw new AppException('VALIDATION_FAILED', 'Не удалось прочитать снимок.')
-  const blob = new Blob([new Uint8Array(image.toPNG())], { type: 'image/png' })
-  await clipboard.write([new ClipboardItem({ 'image/png': blob })])
+  const full = screenshotPath(instanceId, safeName(rawName))
+  try {
+    await copyImageToClipboard(full)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : ''
+    if (message.includes('прочитать изображение')) {
+      throw new AppException('VALIDATION_FAILED', 'Не удалось прочитать снимок.')
+    }
+    throw error
+  }
 }
 
 /** Открывает снимок программой просмотра. */

@@ -1,4 +1,5 @@
-import { app, safeStorage } from 'electron'
+import { app } from '../tauri/runtime'
+import { safeStorage } from '../tauri/oscrypt'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'

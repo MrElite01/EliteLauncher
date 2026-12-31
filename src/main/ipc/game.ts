@@ -1,4 +1,4 @@
-import { BrowserWindow } from 'electron'
+import { BrowserWindow } from '../tauri/runtime'
 import { IPC } from '@shared/constants'
 import type { JavaDetectionResult } from '@shared/types/minecraft'
 import { setGameRunning } from '../app-state'

@@ -1,5 +1,6 @@
-import { app, shell } from 'electron'
+import { app, shell } from '../tauri/runtime'
 import { APP_NAME, IPC } from '@shared/constants'
+import { hostInfo } from '../tauri/host'
 import { ensureDirectory, getLogsDirectory } from '../paths'
 import { getSettings } from '../store/settings'
 import { scheduleUninstall } from '../uninstall'
@@ -11,8 +12,8 @@ export function registerAppHandlers(): void {
     return {
       name: APP_NAME,
       version: app.getVersion(),
-      electron: process.versions.electron,
-      chrome: process.versions.chrome,
+      tauri: hostInfo.tauriVersion,
+      webview: hostInfo.webviewVersion ?? '',
       node: process.versions.node,
       platform: process.platform,
       arch: process.arch,

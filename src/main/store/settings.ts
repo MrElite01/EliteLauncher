@@ -1,8 +1,8 @@
-import Store from 'electron-store'
 import fs from 'node:fs'
 import path from 'node:path'
-import { app } from 'electron'
 import { z } from 'zod'
+import { hostInfo } from '../tauri/host'
+import { JsonStore } from '../tauri/jsonStore'
 import {
   DEFAULT_WINDOW,
   LANGUAGES,
@@ -40,20 +40,20 @@ interface StoreSchema {
   window: WindowState
 }
 
-let store: Store<StoreSchema> | null = null
+let store: JsonStore<StoreSchema> | null = null
 
 /** Версия схемы размеров окна для одноразовой миграции. */
 const WINDOW_VERSION = 16
 
-/** Ленивое создание: bootstrap успевает выставить userData до первого чтения. */
-function getStore(): Store<StoreSchema> {
+/** Ленивое создание: config.json читается при первом обращении. */
+function getStore(): JsonStore<StoreSchema> {
   if (store) return store
 
   migrateLegacyConfig()
 
   // Язык из установщика или системы применяем только при первом запуске:
   // существующий config.json всегда сохраняет выбор игрока.
-  const configPath = path.join(app.getPath('userData'), 'config.json')
+  const configPath = path.join(hostInfo.userData, 'config.json')
   const firstRunSettings: AppSettings = fs.existsSync(configPath)
     ? DEFAULT_SETTINGS
     : { ...DEFAULT_SETTINGS, language: resolveInitialLanguage() }
@@ -68,17 +68,17 @@ function getStore(): Store<StoreSchema> {
         maximized: false,
       },
     },
-    // Не позволяем electron-store молча удалить конфиг: при повреждении
+    // Не позволяем хранилищу молча удалить конфиг: при повреждении
     // сохраняем копию файла, чтобы настройки можно было восстановить.
     clearInvalidConfig: false,
   }
 
-  store = new Store<StoreSchema>(options)
+  store = new JsonStore<StoreSchema>(options)
   try {
     store.get('settings')
   } catch (error) {
     logger.error('config.json повреждён, сохраняем копию и создаём новый', error)
-    const target = path.join(app.getPath('userData'), 'config.json')
+    const target = path.join(hostInfo.userData, 'config.json')
     try {
       if (fs.existsSync(target)) {
         fs.copyFileSync(target, `${target}.corrupt-${Date.now()}`)
@@ -87,7 +87,7 @@ function getStore(): Store<StoreSchema> {
     } catch (backupError) {
       logger.warn('Не удалось сохранить копию повреждённого config.json', backupError)
     }
-    store = new Store<StoreSchema>(options)
+    store = new JsonStore<StoreSchema>(options)
   }
 
   return store
@@ -96,8 +96,8 @@ function getStore(): Store<StoreSchema> {
 /** Переносим старый конфиг Aurora, если нового ещё нет. */
 function migrateLegacyConfig(): void {
   try {
-    const target = path.join(app.getPath('userData'), 'config.json')
-    const legacy = path.join(app.getPath('appData'), 'aurora-launcher', 'aurora-config.json')
+    const target = path.join(hostInfo.userData, 'config.json')
+    const legacy = path.join(hostInfo.appData, 'aurora-launcher', 'aurora-config.json')
     if (fs.existsSync(target) || !fs.existsSync(legacy)) return
     fs.mkdirSync(path.dirname(target), { recursive: true })
     fs.copyFileSync(legacy, target)
@@ -107,13 +107,13 @@ function migrateLegacyConfig(): void {
 }
 
 /**
- * Язык, выбранный в установщике: resources/installer-language.nsh записывает его код
- * в resources/installer-language.txt рядом с установленным приложением.
+ * Язык, выбранный в установщике: nsis/hooks.nsh записывает его код
+ * в resources\installer-language.txt рядом с установленным приложением.
  */
 function installerLanguage(): Language | null {
   try {
     const marker = fs.readFileSync(
-      path.join(process.resourcesPath, 'installer-language.txt'),
+      path.join(hostInfo.resourcesPath, 'installer-language.txt'),
       'utf8',
     )
     return normalizeLanguage(marker)
@@ -124,26 +124,18 @@ function installerLanguage(): Language | null {
 
 /** Язык системы: сначала текущая локаль, затем предпочитаемые языки Windows. */
 function systemLanguage(): Language | null {
-  try {
-    const locale = normalizeLanguage(app.getLocale())
-    if (locale) return locale
-  } catch {
-    // До события ready локаль может быть недоступна.
-  }
-  try {
-    for (const language of app.getPreferredSystemLanguages()) {
-      const normalized = normalizeLanguage(language)
-      if (normalized) return normalized
-    }
-  } catch {
-    // Метод доступен не во всех версиях Electron.
+  const locale = normalizeLanguage(hostInfo.locale)
+  if (locale) return locale
+  for (const language of hostInfo.preferredLanguages) {
+    const normalized = normalizeLanguage(language)
+    if (normalized) return normalized
   }
   return null
 }
 
 /** Язык первого запуска: установщик → система → значение по умолчанию. */
 function resolveInitialLanguage(): Language {
-  if (app.isPackaged) {
+  if (hostInfo.packaged) {
     const installer = installerLanguage()
     if (installer) return installer
   }
@@ -222,7 +214,7 @@ function normalizeDefaultInstanceIcon(raw: unknown): string {
   const id = value.slice(CUSTOM_ICON_PREFIX.length)
   if (!/^[a-z0-9]{4,40}$/.test(id)) return DEFAULT_SETTINGS.defaultInstanceIcon
   try {
-    const directory = path.join(app.getPath('userData'), 'custom-icons')
+    const directory = path.join(hostInfo.userData, 'custom-icons')
     return fs.existsSync(path.join(directory, `${id}.png`))
       ? value
       : DEFAULT_SETTINGS.defaultInstanceIcon

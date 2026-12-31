@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import fsSync from 'node:fs'
 import { isIP } from 'node:net'
 import path from 'node:path'
-import { app } from 'electron'
+import { app } from '../tauri/runtime'
 import { logger } from '../utils/logger'
 
 const SKIN_BASE = 'https://skinsystem.ely.by/skins'

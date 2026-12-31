@@ -1,4 +1,4 @@
-import { app } from 'electron'
+import { app } from './tauri/runtime'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
 import os from 'node:os'

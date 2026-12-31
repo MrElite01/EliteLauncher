@@ -5,7 +5,16 @@ import tseslint from 'typescript-eslint'
 
 export default tseslint.config(
   {
-    ignores: ['out', 'dist', 'node_modules', 'resources', 'package-lock.json'],
+    ignores: [
+      'out',
+      'dist',
+      'node_modules',
+      'resources',
+      'package-lock.json',
+      'src-tauri/target',
+      'src-tauri/gen',
+      'src-tauri/resources',
+    ],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,

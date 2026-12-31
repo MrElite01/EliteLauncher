@@ -128,8 +128,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
 export interface AppInfo {
   name: string
   version: string
-  electron: string
-  chrome: string
+  tauri: string
+  webview: string
   node: string
   platform: string
   arch: string

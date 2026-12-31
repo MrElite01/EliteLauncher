@@ -830,7 +830,9 @@ function WorldsPanel({ instance }: { instance: Instance }) {
     if (files.length === 0) return
     setBusy('add')
     try {
-      const paths = files.map((file) => ipc.instances.pathForFile(file)).filter(Boolean)
+      const paths = (
+        await Promise.all(files.map((file) => ipc.instances.pathForFile(file).catch(() => '')))
+      ).filter(Boolean)
       const classified = await ipc.instances.worldsClassify(paths)
       if (classified.worlds.length === 0) {
         notify.info(

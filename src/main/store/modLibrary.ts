@@ -1,4 +1,4 @@
-import { app } from 'electron'
+import { app } from '../tauri/runtime'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ModLibraryEntry, ModLibrarySnapshot } from '@shared/types/modrinth'
