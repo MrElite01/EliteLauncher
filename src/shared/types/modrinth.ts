@@ -1,3 +1,4 @@
+import type { Language } from '../constants'
 import type { LoaderType } from './instance'
 
 export interface ModrinthSearchHit {
@@ -129,6 +130,8 @@ export interface ResourceSearchRequest {
   mcVersions?: string[]
   /** Пусто — без фильтра по загрузчику. */
   loaders?: LoaderType[]
+  /** Язык лаунчера для локализации описаний и категорий. */
+  language?: Language
   limit?: number
   offset?: number
 }

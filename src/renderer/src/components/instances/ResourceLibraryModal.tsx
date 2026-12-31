@@ -183,6 +183,7 @@ export function ResourceLibraryModal({
             query,
             mcVersions: searchMcVersions,
             loaders: searchLoaders,
+            language,
             limit: 30,
             offset: 0,
           })
@@ -203,7 +204,19 @@ export function ResourceLibraryModal({
     )
 
     return () => window.clearTimeout(timer)
-  }, [open, canSearch, source, kind, query, mcVersion, loader, searchMcVersions, searchLoaders, t])
+  }, [
+    open,
+    canSearch,
+    source,
+    kind,
+    query,
+    language,
+    mcVersion,
+    loader,
+    searchMcVersions,
+    searchLoaders,
+    t,
+  ])
 
   useEffect(() => {
     if (!open || canSearch) return
@@ -237,6 +250,7 @@ export function ResourceLibraryModal({
         query,
         mcVersions: searchMcVersions,
         loaders: searchLoaders,
+        language,
         limit: 30,
         offset,
       })

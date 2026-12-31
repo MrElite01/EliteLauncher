@@ -19,6 +19,7 @@ import type {
   ShaderLoaderResult,
 } from '@shared/types/modrinth'
 import { RESOURCE_KINDS, RESOURCE_SOURCES, SHADER_LOADER_KINDS } from '@shared/types/modrinth'
+import { normalizeLanguage, type Language } from '@shared/constants'
 import { instancePath, readInstanceById } from '../instances/instanceScanner'
 import { isQuitting } from '../app-state'
 import { addInstanceBuild } from '../instances/builds'
@@ -46,7 +47,7 @@ import {
   searchCurseForge,
 } from './curseforge'
 import { hasOptiFineVersion, resolveOptiFineJar } from './optifine'
-import { translateDescriptions } from './translate'
+import { translateTexts } from './translate'
 import { getSettings } from '../store/settings'
 import { readContentMetadata } from '../instances/modMetadata'
 
@@ -97,14 +98,66 @@ interface RawModrinthVersion {
   files?: unknown
 }
 
-async function localizeResourceHits(hits: ResourceSearchHit[]): Promise<ResourceSearchHit[]> {
-  if (hits.length === 0 || getSettings().language !== 'ru') return hits
+/**
+ * Технические метки категорий (загрузчики, разрешения текстур, названия
+ * шейдерных модов), которые не нужно переводить как обычные слова.
+ */
+const UNTRANSLATED_CATEGORY_LABELS = new Set([
+  'fabric',
+  'forge',
+  'neoforge',
+  'quilt',
+  'liteloader',
+  'modloader',
+  'rift',
+  'iris',
+  'optifine',
+  'canvas',
+  '16x',
+  '32x',
+  '48x',
+  '64x',
+  '128x',
+  '256x',
+  '512x',
+])
+
+async function localizeResourceHits(
+  hits: ResourceSearchHit[],
+  language: Language,
+): Promise<ResourceSearchHit[]> {
+  if (hits.length === 0) return hits
   try {
-    const translated = await translateDescriptions(hits.map((hit) => hit.description))
-    return hits.map((hit, index) => {
-      const description = translated[index]
-      return description && description !== hit.description ? { ...hit, description } : hit
+    const categoryLabels = Array.from(
+      new Set(
+        hits
+          .flatMap((hit) => hit.categories)
+          .filter(
+            (category) =>
+              typeof category === 'string' &&
+              category.trim() &&
+              !UNTRANSLATED_CATEGORY_LABELS.has(category.trim().toLowerCase()),
+          ),
+      ),
+    )
+    const translated = await translateTexts(
+      [...categoryLabels, ...hits.map((hit) => hit.description)],
+      language,
+    )
+    const categoryMap = new Map(
+      categoryLabels.map((category, index) => [category, translated[index] ?? category]),
+    )
+    const descriptionOffset = categoryLabels.length
+    let changed = false
+    const localized = hits.map((hit, index) => {
+      const description = translated[descriptionOffset + index] ?? hit.description
+      const categories = hit.categories.map((category) => categoryMap.get(category) ?? category)
+      const categoriesChanged = categories.some((category, i) => category !== hit.categories[i])
+      if (description === hit.description && !categoriesChanged) return hit
+      changed = true
+      return { ...hit, description, categories }
     })
+    return changed ? localized : hits
   } catch {
     return hits
   }
@@ -125,7 +178,7 @@ export async function searchResources(raw: unknown): Promise<ResourceSearchRespo
       offset: request.offset,
     })
     return {
-      hits: await localizeResourceHits(result.hits),
+      hits: await localizeResourceHits(result.hits, request.language),
       totalHits: result.totalHits,
       offset: request.offset,
       limit: request.limit,
@@ -162,6 +215,7 @@ export async function searchResources(raw: unknown): Promise<ResourceSearchRespo
     rawHits
       .map((hit) => mapModrinthHit(hit, request.kind))
       .filter((hit): hit is ResourceSearchHit => hit !== null),
+    request.language,
   )
   return {
     hits,
@@ -1506,12 +1560,14 @@ function validateSearch(raw: unknown): ResourceSearchRequest & {
   loaders: LoaderType[]
   limit: number
   offset: number
+  language: Language
 } {
   const data =
     raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
   const source = parseSource(data.source)
   const kind = parseKind(data.kind)
   const query = typeof data.query === 'string' ? data.query.trim().slice(0, 100) : ''
+  const language = normalizeLanguage(data.language) ?? getSettings().language
   const mcVersions = Array.isArray(data.mcVersions)
     ? data.mcVersions
         .filter((value): value is string => typeof value === 'string')
@@ -1522,7 +1578,7 @@ function validateSearch(raw: unknown): ResourceSearchRequest & {
   const loaders = Array.isArray(data.loaders) ? data.loaders.filter(isLoader).slice(0, 4) : []
   const limit = clamp(Number(data.limit) || 24, 1, 50)
   const offset = clamp(Number(data.offset) || 0, 0, 10_000)
-  return { source, kind, query, mcVersions, loaders, limit, offset }
+  return { source, kind, query, mcVersions, loaders, limit, offset, language }
 }
 
 function normalizeSelections(raw: unknown): ResourceInstallSelection[] {

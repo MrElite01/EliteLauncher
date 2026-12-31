@@ -830,6 +830,8 @@ function buildLaunchArguments(
     }
   }
 
+  const legacyLaunchWrapper = usesLegacyLaunchWrapper(version)
+
   // Окно игры: параметры версии переопределяют глобальные настройки.
   //
   // В полноэкранном режиме размер окна не передаём. Современный Minecraft
@@ -838,22 +840,25 @@ function buildLaunchArguments(
   if (fullscreen) {
     removeArgumentPair(gameArgs, '--width')
     removeArgumentPair(gameArgs, '--height')
-    // Ставим --fullscreen в начало, а не в конец списка.
-    // FMLTweaker (Forge до 1.13, LaunchWrapper) разбирает аргументы парами
-    // «флаг + значение» и теряет одиночный флаг, если он оказался последним.
-    // Из-за этого Майнкрафт не получал --fullscreen и создавал обычное окно,
-    // разворачиваясь в полный экран только после загрузки Forge по options.txt.
-    // В начале за флагом всегда есть следующий аргумент, поэтому он доходит до игры.
-    const fullscreenIndex = gameArgs.indexOf('--fullscreen')
-    if (fullscreenIndex >= 0) gameArgs.splice(fullscreenIndex, 1)
-    gameArgs.unshift('--fullscreen')
-    // Forge и NeoForge до появления окна игры показывают своё окно загрузки
-    // (early display). Разворачиваем его сразу, чтобы перед полноэкранным
-    // Minecraft не мелькало маленькое окно 854×480. Остальные загрузчики и
-    // версии этот аргумент игнорируют, поэтому передаём его всегда — режим
-    // должен быть одинаковым на любом загрузчике и версии.
-    if (!gameArgs.includes('--earlywindow.maximized')) {
-      gameArgs.push('--earlywindow.maximized')
+    while (gameArgs.includes('--fullscreen')) removeArgumentPair(gameArgs, '--fullscreen')
+    if (legacyLaunchWrapper) {
+      // FMLTweaker (Forge до 1.13, LaunchWrapper) разбирает аргументы как пары
+      // «флаг + значение». Одиночный --fullscreen перед другим флагом он
+      // превращает в --fullscreen="" и теряет следующий флаг (например,
+      // --username), а в конце списка теряет сам флаг. Передаём значение
+      // явно: FMLTweaker сохранит пару --fullscreen true, а Minecraft Main
+      // воспримет --fullscreen как логический флаг, а true проигнорирует.
+      gameArgs.unshift('--fullscreen', 'true')
+    } else {
+      // Ставим --fullscreen в начало, а не в конец списка: так его точно
+      // увидят и современные загрузчики, и Minecraft Main.
+      gameArgs.unshift('--fullscreen')
+      // Forge и NeoForge до появления окна игры показывают своё окно загрузки
+      // (early display). Разворачиваем его сразу, чтобы перед полноэкранным
+      // Minecraft не мелькало маленькое окно 854×480.
+      if (!gameArgs.includes('--earlywindow.maximized')) {
+        gameArgs.push('--earlywindow.maximized')
+      }
     }
   } else if (gameWidth > 0 && gameHeight > 0) {
     ensureArgumentPair(gameArgs, '--width', String(gameWidth))
@@ -863,6 +868,7 @@ function buildLaunchArguments(
   if (extraGameArgs.length > 0) {
     gameArgs.push(...extraGameArgs)
   }
+  if (legacyLaunchWrapper) pairLegacyBooleanFlags(gameArgs)
 
   return [...jvmArgs, version.mainClass, ...gameArgs]
 }
@@ -921,11 +927,44 @@ function substitute(value: string, replacements: Record<string, string>): string
 function ensureArgumentPair(args: string[], flag: string, value: string): void {
   const index = args.indexOf(flag)
   if (index >= 0) {
-    if (args[index + 1] !== undefined) args[index + 1] = value
-    else args.push(value)
+    // Если подстановка пустого значения схлопнулась при разбиении строки
+    // legacy-аргументов, следующим токеном может оказаться другой флаг.
+    // Вставляем значение перед ним, а не затираем его.
+    const next = args[index + 1]
+    if (next === undefined || next.startsWith('--')) args.splice(index + 1, 0, value)
+    else args[index + 1] = value
     return
   }
   args.push(flag, value)
+}
+
+/** Профиль запускается через legacy LaunchWrapper (Forge до 1.13, OptiFine и др.). */
+function usesLegacyLaunchWrapper(version: InstalledGame['versionJson']): boolean {
+  const mainClass = version.mainClass ?? ''
+  return (
+    mainClass === 'net.minecraft.launchwrapper.Launch' ||
+    mainClass.startsWith('net.minecraft.launchwrapper.')
+  )
+}
+
+/** Логические флаги Minecraft Main, которые FMLTweaker тоже разбирает как пары. */
+const LEGACY_BOOLEAN_FLAGS = new Set(['--fullscreen', '--demo', '--checkGlErrors'])
+
+/**
+ * FMLTweaker ждёт после каждого флага значение. Одиночный логический флаг
+ * (например, --demo из пользовательских аргументов) он теряет или склеивает
+ * со следующим флагом. Добавляем явное true, чтобы флаг дошёл до игры.
+ */
+function pairLegacyBooleanFlags(args: string[]): void {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]
+    if (!arg || !LEGACY_BOOLEAN_FLAGS.has(arg)) continue
+    const next = args[index + 1]
+    if (next === undefined || next.startsWith('-')) {
+      args.splice(index + 1, 0, 'true')
+    }
+    index += 1
+  }
 }
 
 /** Убирает аргумент и его значение (если оно есть и не похоже на флаг). */
