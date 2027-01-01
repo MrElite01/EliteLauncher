@@ -5,11 +5,12 @@
  * command `backend_invoke` to the Node sidecar, and backend events arrive via
  * the `backend-event` Tauri event.
  *
- * The module also bridges OS file drag & drop: Tauri reports native drops as
- * webview events (the DOM never sees them), so they are converted into
- * synthetic DOM drag events carrying placeholder `File` objects whose real
- * paths are resolved by `pathForFile`. Files that only exist inside the webview
- * (DOM drops, `<input type=file>`) are streamed to the shell's staging folder.
+ * The module also handles OS file drag & drop. The window disables Tauri's
+ * native drag-drop handler so WebView2 delivers DOM drop events (which also
+ * makes HTML5 drag and drop work); dropped files are streamed to the shell's
+ * staging folder and resolved through `pathForFile`. If the native handler is
+ * ever enabled, its events are converted into synthetic DOM drag events
+ * carrying placeholder `File` objects whose real paths are resolved directly.
  */
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -305,7 +306,7 @@ window.addEventListener(
 )
 
 // ---------------------------------------------------------------------------
-// Native drag & drop -> DOM drag events
+// Native drag & drop -> DOM drag events (only when the native handler is enabled)
 // ---------------------------------------------------------------------------
 
 interface NativeDragSession {

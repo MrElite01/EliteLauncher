@@ -251,6 +251,12 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
         .closable(true)
         .visible(false)
         .shadow(true)
+        // The native drag-drop handler replaces WebView2's drop target and
+        // disables HTML5 drag and drop on Windows. Keep WebView2's handler so
+        // drag and drop inside the renderer (instances, groups, accounts)
+        // works; OS file drops arrive as DOM drop events and are staged by the
+        // renderer bridge.
+        .disable_drag_drop_handler()
         .on_navigation(move |url| {
             if is_allowed_url(url, dev) {
                 return true;
