@@ -743,7 +743,7 @@ export function InstancesPage() {
       <div className="flex min-w-0 flex-1 flex-col">
         <div
           className={cn(
-            'min-h-0 flex-1 overflow-y-auto px-3 py-2',
+            'min-h-0 flex-1 overflow-y-auto px-[9.4px] py-2',
             fileDropActive && 'bg-control/[0.03] ring-1 ring-inset ring-control/50',
           )}
           onContextMenu={handleGridContextMenu}
