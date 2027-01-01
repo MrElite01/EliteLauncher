@@ -27,7 +27,7 @@ export const CARD_SIZE_STYLES: Record<CardSize, CardSizeStyle> = {
     // Ширина колонок фиксированная, промежутки постоянные: при расширении окна
     // карточки не растягиваются, а свободное место остаётся справа, пока не
     // хватит места для новой колонки.
-    grid: 'grid-cols-[repeat(auto-fill,minmax(81px,1fr))] gap-x-[8.5px] gap-y-2',
+    grid: 'grid-cols-[repeat(auto-fill,81px)] gap-x-[8.5px] gap-y-2',
     groupMargin: 'mb-1',
     groupTitle: 'text-[11px]',
     cardPadding: 'p-1',
@@ -37,10 +37,10 @@ export const CARD_SIZE_STYLES: Record<CardSize, CardSizeStyle> = {
     loader: 'text-[9px]',
     badge: 'text-[7px] leading-[13px]',
     corner: 'left-1 top-1 right-1',
-    skeletonGrid: 'grid grid-cols-[repeat(auto-fill,minmax(81px,1fr))] gap-x-[8.5px] gap-y-2',
+    skeletonGrid: 'grid grid-cols-[repeat(auto-fill,81px)] gap-x-[8.5px] gap-y-2',
   },
   medium: {
-    grid: 'grid-cols-[repeat(auto-fill,minmax(99px,1fr))] gap-x-[8.8px] gap-y-2',
+    grid: 'grid-cols-[repeat(auto-fill,99px)] gap-x-[8.8px] gap-y-2',
     groupMargin: 'mb-1.5',
     groupTitle: 'text-[12px]',
     cardPadding: 'p-1.5',
@@ -50,10 +50,10 @@ export const CARD_SIZE_STYLES: Record<CardSize, CardSizeStyle> = {
     loader: 'text-[10px]',
     badge: 'text-[8px] leading-[14px]',
     corner: 'left-1.5 top-1.5 right-1.5',
-    skeletonGrid: 'grid grid-cols-[repeat(auto-fill,minmax(99px,1fr))] gap-x-[8.8px] gap-y-2',
+    skeletonGrid: 'grid grid-cols-[repeat(auto-fill,99px)] gap-x-[8.8px] gap-y-2',
   },
   large: {
-    grid: 'grid-cols-[repeat(auto-fill,minmax(123px,1fr))] gap-x-[11.5px] gap-y-2.5',
+    grid: 'grid-cols-[repeat(auto-fill,124px)] gap-x-[11.5px] gap-y-2.5',
     groupMargin: 'mb-2',
     groupTitle: 'text-[13px]',
     cardPadding: 'p-1.5',
@@ -63,6 +63,6 @@ export const CARD_SIZE_STYLES: Record<CardSize, CardSizeStyle> = {
     loader: 'text-[11px]',
     badge: 'text-[9px] leading-[15px]',
     corner: 'left-1.5 top-1.5 right-1.5',
-    skeletonGrid: 'grid grid-cols-[repeat(auto-fill,minmax(123px,1fr))] gap-x-[11.5px] gap-y-2.5',
+    skeletonGrid: 'grid grid-cols-[repeat(auto-fill,124px)] gap-x-[11.5px] gap-y-2.5',
   },
 }
