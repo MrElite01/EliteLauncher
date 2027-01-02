@@ -17,6 +17,7 @@ import { useSkinStore } from './store/skins'
 import { useUiStore } from './store/ui'
 import { useUpdaterStore } from './store/updater'
 import { StatusBar } from './components/layout/StatusBar'
+import { TitleBar } from './components/layout/TitleBar'
 import { Toolbar } from './components/layout/Toolbar'
 import { UpdateModal } from './components/layout/UpdateModal'
 import { BuildImportProgressModal } from './components/instances/BuildImportProgressModal'
@@ -135,6 +136,7 @@ export default function App() {
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-bg text-fg">
+      <TitleBar />
       <Toolbar />
 
       <main className="relative min-h-0 flex-1 overflow-hidden">

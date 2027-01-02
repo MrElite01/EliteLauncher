@@ -74,8 +74,8 @@ function WindowButton({
       onClick={onClick}
       className={
         danger
-          ? 'no-drag grid h-9 w-10 place-items-center text-muted transition-colors hover:bg-[#e81123] hover:text-white'
-          : 'no-drag grid h-9 w-10 place-items-center text-muted transition-colors hover:bg-fg/[0.08] hover:text-fg'
+          ? 'no-drag grid h-full w-[46px] place-items-center text-muted transition-colors hover:bg-[#e81123] hover:text-white'
+          : 'no-drag grid h-full w-[46px] place-items-center text-muted transition-colors hover:bg-fg/[0.08] hover:text-fg'
       }
     >
       {children}
