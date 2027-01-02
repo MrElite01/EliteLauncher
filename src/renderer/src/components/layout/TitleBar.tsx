@@ -18,7 +18,7 @@ export function TitleBar() {
   return (
     <div
       onDoubleClick={handleDoubleClick}
-      className="drag-region flex h-8 shrink-0 select-none items-center gap-2 border-b border-border bg-bg pl-2.5"
+      className="drag-region flex h-[34px] shrink-0 select-none items-center gap-2 border-b border-border bg-bg pl-2.5"
     >
       <Logo size={18} />
       <span className="min-w-0 truncate text-xs font-medium text-fg/90">{APP_NAME}</span>

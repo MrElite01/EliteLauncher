@@ -36,7 +36,7 @@ export function Toolbar() {
   return (
     <header
       onDoubleClick={handleDoubleClick}
-      className="drag-region flex h-9 shrink-0 items-center gap-1 border-b border-border bg-surface pl-2 pr-2.5"
+      className="drag-region flex h-[38px] shrink-0 items-center gap-1 border-b border-border bg-surface pl-2 pr-2.5"
     >
       <div className="flex min-w-0 flex-1 items-center gap-1 whitespace-nowrap">
         <Button
