@@ -60,7 +60,7 @@ export function AccountMenu() {
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
-        className="focus-ring flex h-8 items-center gap-2 rounded px-1.5 text-xs text-fg transition-colors hover:bg-fg/[0.07]"
+        className="focus-ring flex h-7 items-center gap-2 rounded px-1.5 text-xs text-fg transition-colors hover:bg-fg/[0.07]"
         aria-haspopup="menu"
         aria-expanded={open}
         title={t('account.manage')}
