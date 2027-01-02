@@ -66,7 +66,7 @@ export function InstancePanel() {
   const instance = instances.find((item) => item.id === selectedId) ?? null
 
   return (
-    <aside className="flex w-[168px] shrink-0 flex-col border-l border-border bg-surface">
+    <aside className="flex w-[202px] shrink-0 flex-col border-l border-border bg-surface">
       {instance ? (
         <PanelContent
           instance={instance}
